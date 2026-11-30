@@ -67,6 +67,7 @@ flowchart LR
 | `/history` | DM / Group | View recent completed transfers |
 | `/clear` | DM / Group | Delete tracked bot messages in the current chat |
 | `/reqgroup` | Admin / Group | Request Owner approval for a group or channel |
+| `/leave [id \| @user \| name]` | Admin / Group | Make the bot leave a specific group or channel (or open interactive DM picker) |
 | `/admin`, `/auth`, `/unauth`, `/authorize` | Owner | Manage admins and approved groups/channels |
 
 > **Group Behavior:** Bare links sent in approved groups trigger a **Download This / Ignore** prompt (or run immediately with `/m`, `/l`, or `/yt`). Plain forwarded media without `/m` / `/l` (unless its caption contains a link) is ignored, while in private DMs bare URLs and forwarded Telegram files start automatically.

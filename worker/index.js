@@ -3036,7 +3036,10 @@ async function buildOwnerAdminPanel(tab = 'main', env) {
       for (const c of chatList) {
         const label = c.title || c.username || c.chatId;
         body += `• <b>${escapeHtml(label)}</b> (<code>${escapeHtml(c.type || 'group')}</code>) — <code>${escapeHtml(c.chatId)}</code>\n`;
-        rows.push([{ text: `🔌 Revoke ${truncate(label, 22)}`, callback_data: `grp_del:${c.chatId}`, style: 'danger' }]);
+        rows.push([
+          { text: `🔌 Revoke ${truncate(label, 14)}`, callback_data: `grp_del:${c.chatId}`, style: 'primary' },
+          { text: '🚪 Leave', callback_data: `grp_leave:${c.chatId}`, style: 'danger' }
+        ]);
       }
     }
     rows.push([{ text: '↩ Back', callback_data: 'adm_panel:main', style: 'primary' }]);
@@ -3177,6 +3180,11 @@ async function handleTelegramUpdate(update, env) {
       return;
     }
 
+    if ((cmd === '/leave' || cmd === '/leavegroup') && hasActor && (await isAdmin(userId, env))) {
+      await handleLeaveGroupCommand(chatId, userId, cmdArgs, msg, { isPrivate: false, isGroup, isChannel, threadId }, env);
+      return;
+    }
+
     chatRecord = await getApprovedChat(chatId, env);
     if (!chatRecord) {
       const explicitTrigger = isChannel || ['/start', '/help', '/m', '/mirror', '/l', '/leech', '/yt', '/ytdl', '/login', '/ghlogin', '/request', '/reqgroup'].includes(cmd);
@@ -3211,7 +3219,7 @@ async function handleTelegramUpdate(update, env) {
       await restorePromptScreen(chatId, userId, pState, env, threadId);
       return;
     }
-    if (cmd && ['/start', '/help', '/login', '/logout', '/ghlogin', '/ghlogout', '/settings', '/clear', '/setdldir', '/status', '/admin', '/admins', '/tasks', '/history'].includes(cmd)) {
+    if (cmd && ['/start', '/help', '/login', '/logout', '/ghlogin', '/ghlogout', '/settings', '/clear', '/setdldir', '/status', '/admin', '/admins', '/leave', '/leavegroup', '/tasks', '/history'].includes(cmd)) {
       await getStore(env).delete(pKey);
     } else {
       const promptState = JSON.parse(promptRaw);
@@ -3274,6 +3282,15 @@ async function handleTelegramUpdate(update, env) {
     }
     const panel = await buildOwnerAdminPanel('main', env);
     await sendMessage(chatId, panel.text, env, panel.kb, msg.message_id, threadId);
+    return;
+  }
+
+  if (cmd === '/leave' || cmd === '/leavegroup') {
+    if (!hasActor || !(await isAdmin(userId, env))) {
+      await sendMessage(chatId, `<i>Admin-only command.</i>`, env, null, msg.message_id, threadId);
+      return;
+    }
+    await handleLeaveGroupCommand(chatId, userId, cmdArgs, msg, { isPrivate, isGroup, isChannel, threadId }, env);
     return;
   }
 
@@ -3575,8 +3592,8 @@ async function handleTelegramUpdate(update, env) {
   });
 }
 
-async function handleGroupLinkRequest(dmChatId, userId, username, rawInput, env) {
-  const input = rawInput.trim();
+function resolveChatTargetKey(rawInput) {
+  const input = String(rawInput || '').trim();
   let lookupKey = '';
   let isInviteLink = false;
 
@@ -3585,7 +3602,7 @@ async function handleGroupLinkRequest(dmChatId, userId, username, rawInput, env)
   } else if (/^@[a-zA-Z0-9_]{4,}$/.test(input)) {
     lookupKey = input;
   } else {
-    const mPub = input.match(/t\.me\/([a-zA-Z0-9_]{4,})(?:\/\d+)?$/i);
+    const mPub = input.match(/t\.me\/([a-zA-Z0-9_]{4,})(?:\/\d+)?\/?$/i);
     if (mPub && !['joinchat', 'c', 's'].includes(mPub[1].toLowerCase())) {
       lookupKey = `@${mPub[1]}`;
     } else if (/t\.me\/(?:\+|joinchat\/)/i.test(input)) {
@@ -3597,6 +3614,263 @@ async function handleGroupLinkRequest(dmChatId, userId, username, rawInput, env)
       }
     }
   }
+  return { input, lookupKey, isInviteLink };
+}
+
+async function performLeaveTelegramChat(targetRef, fallbackLabel, env, callerChatId = null) {
+  const chats = await getChatsMap(env);
+  let resolvedCid = String(targetRef || '').trim();
+  let label = fallbackLabel || resolvedCid;
+
+  if (resolvedCid.startsWith('@')) {
+    const unameClean = resolvedCid.slice(1).toLowerCase();
+    const cached = Object.values(chats).find(c => (c.username || '').toLowerCase() === unameClean);
+    if (cached) {
+      resolvedCid = String(cached.chatId);
+      label = cached.title || label;
+    }
+    try {
+      const chatRes = await fetch(
+        `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/getChat?chat_id=${encodeURIComponent(targetRef)}`
+      );
+      const chatData = await chatRes.json();
+      if (chatData?.ok && chatData.result) {
+        if (chatData.result.type === 'private') {
+          return { ok: false, chatId: String(chatData.result.id), label, error: 'Target is a private user chat, not a group or channel.' };
+        }
+        resolvedCid = String(chatData.result.id);
+        label = chatData.result.title || label;
+      }
+    } catch (_) {}
+  } else if (/^-?\d+$/.test(resolvedCid)) {
+    const saved = chats[resolvedCid];
+    if (saved) {
+      label = saved.title || saved.username || label;
+    } else if (Number(resolvedCid) > 0) {
+      return { ok: false, chatId: resolvedCid, label, error: 'Cannot leave a private user DM. Specify a group or channel ID (e.g. -100...).' };
+    } else {
+      try {
+        const chatRes = await fetch(
+          `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/getChat?chat_id=${encodeURIComponent(resolvedCid)}`
+        );
+        const chatData = await chatRes.json();
+        if (chatData?.ok && chatData.result?.title) {
+          label = chatData.result.title;
+        }
+      } catch (_) {}
+    }
+  }
+
+  const savedRec = chats[resolvedCid] || null;
+  if (savedRec) label = savedRec.title || label;
+
+  if (callerChatId != null && String(resolvedCid) === String(callerChatId)) {
+    await sendMessage(
+      callerChatId,
+      `<blockquote><b>Leaving Chat</b>\n\nLeaving <b>${escapeHtml(label)}</b> (<code>${escapeHtml(resolvedCid)}</code>)...</blockquote>`,
+      env
+    ).catch(() => {});
+  }
+
+  let tgOk = false;
+  let tgDesc = '';
+  try {
+    const leaveRes = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/leaveChat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: resolvedCid })
+    });
+    const leaveData = await leaveRes.json().catch(() => null);
+    tgOk = !!leaveData?.ok;
+    tgDesc = String(leaveData?.description || '');
+  } catch (e) {
+    tgDesc = String(e?.message || e || 'Network error calling leaveChat');
+  }
+
+  const low = tgDesc.toLowerCase();
+  const alreadyOut =
+    !tgOk &&
+    (low.includes('kicked') ||
+      low.includes('not a member') ||
+      low.includes('chat not found') ||
+      low.includes('deactivated') ||
+      low.includes('user is not in'));
+
+  if (tgOk || (alreadyOut && savedRec)) {
+    let removedAuth = false;
+    if (chats[resolvedCid]) {
+      delete chats[resolvedCid];
+      await saveChatsMap(chats, env);
+      removedAuth = true;
+    }
+    await getStore(env).delete(`req:chat:${resolvedCid}`).catch(() => {});
+    return { ok: true, chatId: resolvedCid, label, alreadyOut, removedAuth, note: tgDesc };
+  }
+
+  return { ok: false, chatId: resolvedCid, label, error: tgDesc || 'Telegram leaveChat failed.' };
+}
+
+async function buildLeaveGroupPanel(env, noticeHtml = '') {
+  const chats = await getChatsMap(env);
+  const chatList = Object.values(chats);
+  const rows = [];
+  let listHtml = '';
+
+  if (!chatList.length) {
+    listHtml = '<i>No authorized groups or channels tracked.</i>\n\n';
+  } else {
+    for (const c of chatList) {
+      const label = c.title || (c.username ? `@${c.username}` : c.chatId);
+      listHtml += `• <b>${escapeHtml(label)}</b> (<code>${escapeHtml(c.type || 'group')}</code>) — <code>${escapeHtml(c.chatId)}</code>\n`;
+      rows.push([{ text: `🚪 Leave ${truncate(label, 24)}`, callback_data: `grp_leave_dm:${c.chatId}`, style: 'danger' }]);
+    }
+    listHtml += '\n';
+  }
+  rows.push([{ text: 'Close', callback_data: 'grp_leave_close', style: 'primary' }]);
+
+  const banner = noticeHtml ? `${noticeHtml}\n\n` : '';
+  return {
+    text:
+      `<blockquote><b>Leave Group / Channel</b></blockquote>\n\n` +
+      banner +
+      listHtml +
+      `<i>Tip: You can also run </i><code>/leave &lt;chat_id | @username | t.me link | group name&gt;</code><i> for any group (including unapproved ones), or run </i><code>/leave</code><i> inside the group itself.</i>`,
+    kb: { inline_keyboard: rows }
+  };
+}
+
+async function handleLeaveGroupCommand(chatId, userId, rawArgs, msg, opts, env) {
+  const { isPrivate, threadId } = opts;
+  const arg = String(rawArgs || '').trim();
+  const fwdChat = msg?.reply_to_message?.forward_from_chat;
+
+  if (!arg) {
+    if (!isPrivate) {
+      const res = await performLeaveTelegramChat(String(chatId), msg?.chat?.title || String(chatId), env, chatId);
+      if (res.ok) {
+        await sendMessage(
+          userId,
+          `<blockquote><b>Left Chat ✓</b>\n\n<b>${escapeHtml(res.label)}</b> (<code>${escapeHtml(res.chatId)}</code>)${res.removedAuth ? '\n<i>Removed from authorized chats.</i>' : ''}</blockquote>`,
+          env
+        ).catch(() => {});
+      } else {
+        await sendMessage(
+          chatId,
+          `<blockquote><b>Failed to Leave Chat</b>\n\n${escapeHtml(res.error)}</blockquote>`,
+          env,
+          null,
+          msg?.message_id,
+          threadId
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    if (fwdChat && fwdChat.type !== 'private') {
+      const res = await performLeaveTelegramChat(String(fwdChat.id), fwdChat.title || fwdChat.username || String(fwdChat.id), env, chatId);
+      await sendMessage(
+        chatId,
+        res.ok
+          ? `<blockquote><b>${res.alreadyOut ? 'Cleaned Up Chat' : 'Left Chat ✓'}</b>\n\n<b>${escapeHtml(res.label)}</b> (<code>${escapeHtml(res.chatId)}</code>)${res.removedAuth ? '\n<i>Removed from authorized chats.</i>' : ''}</blockquote>`
+          : `<blockquote><b>Failed to Leave Chat</b>\n\n${escapeHtml(res.error)}</blockquote>`,
+        env,
+        null,
+        msg?.message_id,
+        threadId
+      );
+      return;
+    }
+
+    const panel = await buildLeaveGroupPanel(env);
+    await sendMessage(chatId, panel.text, env, panel.kb, msg?.message_id, threadId);
+    return;
+  }
+
+  const { lookupKey } = resolveChatTargetKey(arg);
+  if (lookupKey) {
+    const res = await performLeaveTelegramChat(lookupKey, '', env, chatId);
+    if (res.ok && String(res.chatId) === String(chatId)) {
+      await sendMessage(
+        userId,
+        `<blockquote><b>Left Chat ✓</b>\n\n<b>${escapeHtml(res.label)}</b> (<code>${escapeHtml(res.chatId)}</code>)</blockquote>`,
+        env
+      ).catch(() => {});
+      return;
+    }
+    await sendMessage(
+      chatId,
+      res.ok
+        ? `<blockquote><b>${res.alreadyOut ? 'Cleaned Up Chat' : 'Left Chat ✓'}</b>\n\n<b>${escapeHtml(res.label)}</b> (<code>${escapeHtml(res.chatId)}</code>)${res.removedAuth ? '\n<i>Removed from authorized chats.</i>' : ''}</blockquote>`
+        : `<blockquote><b>Failed to Leave Chat</b>\n\n${escapeHtml(res.error)}</blockquote>`,
+      env,
+      null,
+      msg?.message_id,
+      threadId
+    );
+    return;
+  }
+
+  // Name/title lookup across saved groups & channels
+  const chats = await getChatsMap(env);
+  const queryLow = arg.toLowerCase().replace(/^@/, '');
+  const list = Object.values(chats);
+  const exact = list.filter(c => (c.title || '').toLowerCase() === queryLow || (c.username || '').toLowerCase() === queryLow);
+  const matches = exact.length
+    ? exact
+    : list.filter(c => (c.title || '').toLowerCase().includes(queryLow) || (c.username || '').toLowerCase().includes(queryLow));
+
+  if (!matches.length) {
+    await sendMessage(
+      chatId,
+      `<i>No authorized group found matching </i><code>${escapeHtml(arg)}</code><i>.\n\nPass its numeric ID (e.g. </i><code>/leave -1001234567890</code><i>), </i><code>@username</code><i>, or </i><code>t.me/c/...</code><i> link.</i>`,
+      env,
+      null,
+      msg?.message_id,
+      threadId
+    );
+    return;
+  }
+
+  if (matches.length === 1) {
+    const target = matches[0];
+    const res = await performLeaveTelegramChat(target.chatId, target.title || '', env, chatId);
+    if (res.ok && String(res.chatId) === String(chatId)) {
+      await sendMessage(
+        userId,
+        `<blockquote><b>Left Chat ✓</b>\n\n<b>${escapeHtml(res.label)}</b> (<code>${escapeHtml(res.chatId)}</code>)</blockquote>`,
+        env
+      ).catch(() => {});
+      return;
+    }
+    await sendMessage(
+      chatId,
+      res.ok
+        ? `<blockquote><b>${res.alreadyOut ? 'Cleaned Up Chat' : 'Left Chat ✓'}</b>\n\n<b>${escapeHtml(res.label)}</b> (<code>${escapeHtml(res.chatId)}</code>)${res.removedAuth ? '\n<i>Removed from authorized chats.</i>' : ''}</blockquote>`
+        : `<blockquote><b>Failed to Leave Chat</b>\n\n${escapeHtml(res.error)}</blockquote>`,
+      env,
+      null,
+      msg?.message_id,
+      threadId
+    );
+    return;
+  }
+
+  const pickRows = matches.slice(0, 8).map(c => [
+    { text: `🚪 Leave ${truncate(c.title || c.chatId, 24)}`, callback_data: `grp_leave_dm:${c.chatId}`, style: 'danger' }
+  ]);
+  pickRows.push([{ text: 'Close', callback_data: 'grp_leave_close', style: 'primary' }]);
+  await sendMessage(
+    chatId,
+    `<blockquote><b>Multiple Groups Match "<code>${escapeHtml(arg)}</code>"</b></blockquote>\n\nSelect the group to leave:`,
+    env,
+    { inline_keyboard: pickRows },
+    msg?.message_id,
+    threadId
+  );
+}
+
+async function handleGroupLinkRequest(dmChatId, userId, username, rawInput, env) {
+  const { input, lookupKey, isInviteLink } = resolveChatTargetKey(rawInput);
 
   if (lookupKey) {
     try {
@@ -4987,7 +5261,7 @@ async function handleCallbackQuery(cb, env) {
     return;
   }
 
-  if (data === 'adm_close' || data === 'adm_add' || data.startsWith('adm_panel:') || data.startsWith('adm_del:') || data.startsWith('adm_pdel:') || data.startsWith('grp_del:')) {
+  if (data === 'adm_close' || data === 'adm_add' || data.startsWith('adm_panel:') || data.startsWith('adm_del:') || data.startsWith('adm_pdel:') || data.startsWith('grp_del:') || data.startsWith('grp_leave:')) {
     if (!isOwner(userId, env)) {
       await answerCb(cb.id, 'Owner only.', true, env);
       return;
@@ -5053,6 +5327,45 @@ async function handleCallbackQuery(cb, env) {
       await editMessage(chatId, msgId, panel.text, env, panel.kb);
       return;
     }
+    if (data.startsWith('grp_leave:')) {
+      const targetCid = data.slice('grp_leave:'.length);
+      const res = await performLeaveTelegramChat(targetCid, '', env, chatId);
+      await answerCb(
+        cb.id,
+        res.ok ? (res.alreadyOut ? 'Removed (not in chat)' : 'Left chat!') : truncate(res.error || 'Leave failed', 60),
+        !res.ok,
+        env
+      );
+      const panel = await buildOwnerAdminPanel('chats', env);
+      await editMessage(chatId, msgId, panel.text, env, panel.kb);
+      return;
+    }
+  }
+
+  if (data === 'grp_leave_close' || data.startsWith('grp_leave_dm:')) {
+    if (!(await isAdmin(userId, env))) {
+      await answerCb(cb.id, 'Admin only.', true, env);
+      return;
+    }
+    if (data === 'grp_leave_close') {
+      await deleteMessage(chatId, msgId, env);
+      await answerCb(cb.id, 'Closed', false, env);
+      return;
+    }
+    const targetCid = data.slice('grp_leave_dm:'.length);
+    const res = await performLeaveTelegramChat(targetCid, '', env, chatId);
+    const notice = res.ok
+      ? `✓ ${res.alreadyOut ? 'Cleaned up' : 'Left'} <b>${escapeHtml(res.label)}</b> (<code>${escapeHtml(res.chatId)}</code>).`
+      : `⚠ Failed to leave <code>${escapeHtml(targetCid)}</code>: ${escapeHtml(res.error)}`;
+    await answerCb(
+      cb.id,
+      res.ok ? (res.alreadyOut ? 'Cleaned up stale chat' : 'Left group!') : 'Failed to leave chat',
+      !res.ok,
+      env
+    );
+    const panel = await buildLeaveGroupPanel(env, notice);
+    await editMessage(chatId, msgId, panel.text, env, panel.kb);
+    return;
   }
 
   if (data === 'st_user_prompt' || data === 'st_active_tasks' || data === 'st_panel') {
@@ -7704,7 +8017,8 @@ async function sendHelpScreen(chatId, userId, env, opts = {}) {
   let adminLines = '';
   if (!opts.isGroup && isAdminUser) {
     adminLines += `\n\n<b>Admin Commands (DM)</b>\n\n` +
-      `<code>/reqgroup &lt;link_or_id&gt;</code> — Request Owner approval for a Group or Channel`;
+      `<code>/reqgroup &lt;link_or_id&gt;</code> — Request Owner approval for a Group or Channel\n\n` +
+      `<code>/leave [id|@user|name]</code> — Make the bot leave a Group or Channel (or open picker)`;
   }
   if (!opts.isGroup && isOwnerUser) {
     adminLines += `\n\n<b>Owner Commands</b>\n\n` +
