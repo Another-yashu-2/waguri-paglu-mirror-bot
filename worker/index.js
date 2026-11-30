@@ -252,7 +252,7 @@ const YT_AUDIO_QUALITIES = new Set(['mp3', 'm4a', 'opus', 'flac']);
 const YT_CONTAINERS = ['mp4', 'mkv', 'auto'];
 const MEDIA_DOMAINS = new Set([
   'youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be',
-  'instagram.com', 'tiktok.com', 'vm.tiktok.com', 'vt.tiktok.com',
+  'instagram.com', 'instagr.am', 'tiktok.com', 'vm.tiktok.com', 'vt.tiktok.com', 'tiktokv.com',
   'twitter.com', 'x.com', 'reddit.com', 'v.redd.it',
   'twitch.tv', 'clips.twitch.tv', 'vimeo.com', 'dailymotion.com',
   'soundcloud.com', 'facebook.com', 'fb.watch', 'bilibili.com',
@@ -3222,11 +3222,15 @@ async function handleTelegramUpdate(update, env) {
   }
 
   // 4) Direct media handling
-  // In Groups: ignore plain chat media unless captioned with /m, /mirror, /l, or /leech
+  // In Groups: ignore plain chat media unless captioned with /m, /mirror, /l, or /leech (or ask if caption has URLs)
   if (directMedia) {
     const hasMirrorCmdCaption = cmd === '/m' || cmd === '/mirror';
     const hasLeechCmdCaption = cmd === '/l' || cmd === '/leech';
     if (isGroup && !hasMirrorCmdCaption && !hasLeechCmdCaption) {
+      const captionUrls = hasActor && text ? extractUrls(text, msg.caption_entities) : [];
+      if (captionUrls.length) {
+        await sendGcLinkPrompt(chatId, userId, msg, captionUrls, env, threadId, chatType);
+      }
       return;
     }
     const isSmallTxt =
@@ -3524,12 +3528,15 @@ async function handleTelegramUpdate(update, env) {
   const isMCmd = cmd === '/m' || cmd === '/mirror';
   const isLCmd = cmd === '/l' || cmd === '/leech';
 
-  // In Groups: ignore bare links that do not start with /m, /l, or /yt
+  let urls = extractUrls(text, msg.entities || msg.caption_entities);
+
+  // In approved Groups: detect bare links (without a leading slash command) and prompt Download or Ignore
   if (isGroup && !isYtCmd && !isMCmd && !isLCmd) {
+    if (hasActor && !cmd && urls.length) {
+      await sendGcLinkPrompt(chatId, userId, msg, urls, env, threadId, chatType);
+    }
     return;
   }
-
-  let urls = extractUrls(text);
 
   if (!urls.length && (isMCmd || isYtCmd || isLCmd) && msg.reply_to_message) {
     const repliedMedia = extractTelegramMedia(msg.reply_to_message);
@@ -3545,7 +3552,7 @@ async function handleTelegramUpdate(update, env) {
       return;
     }
     const repliedText = msg.reply_to_message.text || msg.reply_to_message.caption || '';
-    urls = extractUrls(repliedText);
+    urls = extractUrls(repliedText, msg.reply_to_message.entities || msg.reply_to_message.caption_entities);
   }
 
   if (!urls.length) {
@@ -3876,6 +3883,37 @@ async function handleDocumentMessage(msg, env, ctx = {}) {
     threadId: ctx.threadId
   });
   return true;
+}
+
+async function sendGcLinkPrompt(chatId, userId, msg, urls, env, threadId = null, chatType = 'group') {
+  const promptId = crypto.randomUUID().replace(/-/g, '').slice(0, 10);
+  await getStore(env).put(
+    `gc_link:${promptId}`,
+    JSON.stringify({
+      urls: urls.slice(0, MAX_BATCH_URLS),
+      userId: String(userId),
+      chatId: String(chatId),
+      chatType,
+      threadId: threadId || null,
+      replyToMsgId: msg?.message_id || null,
+      createdAt: Date.now()
+    }),
+    { expirationTtl: 1800 }
+  );
+  const preview = urls.length === 1
+    ? `🔗 <code>${escapeHtml(truncate(urls[0], 72))}</code>`
+    : `🔗 <b>${urls.length} links detected</b>\n<code>${escapeHtml(truncate(urls[0], 64))}</code>`;
+  const text =
+    `<blockquote><b>Link${urls.length > 1 ? 's' : ''} Detected</b></blockquote>\n\n` +
+    `${preview}\n\n` +
+    `Do you want to download ${urls.length > 1 ? 'these links' : 'this link'}?`;
+  const kb = {
+    inline_keyboard: [[
+      { text: '📥 Download This', callback_data: `gcl_dl:${promptId}`, style: 'success' },
+      { text: '✖ Ignore', callback_data: `gcl_ign:${promptId}`, style: 'danger' }
+    ]]
+  };
+  await sendMessage(chatId, text, env, kb, msg?.message_id || null, threadId);
 }
 
 async function startTaskFromUrls(chatId, userId, username, replyToMsgId, urls, env, opts = {}) {
@@ -5615,6 +5653,46 @@ async function handleCallbackQuery(cb, env) {
       await launchMirrorTask(task, env);
       return;
     }
+  }
+
+  if (data.startsWith('gcl_dl:') || data.startsWith('gcl_ign:')) {
+    const isDl = data.startsWith('gcl_dl:');
+    const promptId = data.split(':')[1];
+    const raw = await getStore(env).get(`gc_link:${promptId}`);
+    if (!raw) {
+      await answerCb(cb.id, 'Link prompt expired.', true, env);
+      if (!isDl) await deleteMessage(chatId, msgId, env).catch(() => {});
+      return;
+    }
+    const rec = JSON.parse(raw);
+    const allowed =
+      String(rec.userId) === String(userId) ||
+      isOwner(userId, env) ||
+      (await isAdmin(userId, env)) ||
+      (await isTelegramGroupAdmin(chatId, userId, env));
+    if (!allowed) {
+      await answerCb(cb.id, 'Only the link sender or a group/bot admin can choose.', true, env);
+      return;
+    }
+    await getStore(env).delete(`gc_link:${promptId}`);
+    if (!isDl) {
+      await answerCb(cb.id, 'Ignored', false, env);
+      const del = await deleteMessage(chatId, msgId, env).catch(() => null);
+      if (!del?.ok) {
+        await editMessage(chatId, msgId, `<i>Ignored.</i>`, env).catch(() => {});
+      }
+      return;
+    }
+    await answerCb(cb.id, 'Starting...', false, env);
+    const uname = cb.from.username || cb.from.first_name || 'User';
+    const chatRecord = (rec.chatType || chatType) !== 'private' ? await getApprovedChat(chatId, env) : null;
+    await startTaskFromUrls(chatId, userId, uname, rec.replyToMsgId || msgId, rec.urls, env, {
+      editMsgId: msgId,
+      chatType: rec.chatType || chatType,
+      chatRecord,
+      threadId: rec.threadId || threadId
+    });
+    return;
   }
 
   if (data.startsWith('tm_try_yt:')) {
@@ -7654,7 +7732,7 @@ async function sendHelpScreen(chatId, userId, env, opts = {}) {
     `/history — View recent transfers\n\n` +
     `/clear — Clear current chat messages (keeps /history intact)\n\n` +
     `<b>Group Storage Rules</b>\n\n` +
-    `• Bare links &amp; casual media in groups are ignored — always use <code>/m</code>, <code>/l</code>, or <code>/yt</code>.\n` +
+    `• Bare links in approved groups prompt <b>Download This</b> or <b>Ignore</b> (or run immediately via <code>/m</code>, <code>/l</code>, or <code>/yt</code>); casual media requires <code>/m</code> or <code>/l</code>.\n` +
     `• Without <code>/login</code>, group <code>/m</code> files upload to shared temporary Drive storage (public link, auto-deleted after <b>5 days</b>; files ≤ 50 GB can be requested for permanent storage).\n` +
     `• With <code>/login</code>, your group mirrors upload straight to <b>your own Drive</b> privately.` +
     `${adminLines}\n\n` +
@@ -7748,16 +7826,27 @@ async function sendSettingsMenu(chatId, userId, profile, editMsgId, env, threadI
   }
 }
 
-function extractUrls(text) {
-  const matches = text.match(/https?:\/\/[^\s<>"{}|\\^`[\]]+/gi) || [];
+function extractUrls(text, entities = null) {
+  const matches = String(text || '').match(/https?:\/\/[^\s<>"{}|\\^`[\]]+/gi) || [];
   const seen = new Set();
   const out = [];
-  for (let raw of matches) {
-    raw = raw.replace(/[.,;!?)]+$/, '');
-    if (raw && !seen.has(raw)) {
-      seen.add(raw);
-      out.push(raw);
-      if (out.length >= MAX_BATCH_URLS) break;
+  const pushUrl = (raw) => {
+    const clean = String(raw || '').trim().replace(/[.,;!?)]+$/, '');
+    if (clean && /^https?:\/\//i.test(clean) && !seen.has(clean) && out.length < MAX_BATCH_URLS) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  };
+  for (const raw of matches) {
+    pushUrl(raw);
+    if (out.length >= MAX_BATCH_URLS) return out;
+  }
+  if (Array.isArray(entities)) {
+    for (const ent of entities) {
+      if (ent?.type === 'text_link' && ent.url) {
+        pushUrl(ent.url);
+        if (out.length >= MAX_BATCH_URLS) break;
+      }
     }
   }
   return out;

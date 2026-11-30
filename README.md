@@ -34,9 +34,10 @@ flowchart LR
 
 ### Supported Sources
 - **Direct Links & Batches:** Multi-connection `Aria2c v1.37.0` (`-x16 -s16`) with geo-CDN `sourceUrl` fallback recovery, HTTP redirect unwrapping, and `.txt` / multi-URL batch queues (up to `50` links).
-- **yt-dlp Media (`youtube.com`, `youtu.be`, Instagram, Facebook, TikTok, X/Twitter, Twitch, Vimeo, Reddit, SoundCloud, etc.):**
+- **yt-dlp + gallery-dl Social Media (`youtube.com`, `youtu.be`, Instagram, Facebook, TikTok, X/Twitter, Twitch, Vimeo, Reddit, SoundCloud, etc.):**
   - **YouTube Long Videos & Playlists:** Warm-runner pre-probing (`ytdl_probe` mode) fetches live format variants (`4K` / `2K` / `1080p` / `720p` / `480p` / `240p` + `FLAC` / `320kbps MP3`), exact/estimated sizes, channel & description preview, and clean 16:9 fill-cropped thumbnails — plus trim ranges, subtitles, SponsorBlock removal, metadata embedding, and automatic **5-hour slicing + FFmpeg concat merge** for VODs longer than 5 hours.
   - **YouTube Shorts & Other Streaming Platforms:** Automatically bypasses the options menu and launches immediately, uploading `< 2000 MiB` files straight to **Telegram Leech (Media)** and `>= 2000 MiB` files to **Gofile** (unless explicitly triggered with `/leech`).
+  - **Instagram & TikTok Posts (Reels, Videos, Photos, Carousels & Slideshows):** Uses `yt-dlp` and `gallery-dl` (with `.webp` → `.jpg` conversion via FFmpeg) so both video reels and multi-photo Instagram `/p/...` carousels or TikTok `/photo/...` slideshows are downloaded and sent as viewable Telegram media.
 - **Google Drive Links:** Single files and recursive folders, including public fallback downloads when unauthenticated.
 - **Telegram Media & `t.me` Posts:** Forwarded/replied files up to **4 GB** downloaded over MTProto via Kurigram.
 - **Gofile:** Files and recursive folders via Gofile API with `1 MiB` chunked multi-try streaming.
@@ -68,7 +69,7 @@ flowchart LR
 | `/reqgroup` | Admin / Group | Request Owner approval for a group or channel |
 | `/admin`, `/auth`, `/unauth`, `/authorize` | Owner | Manage admins and approved groups/channels |
 
-> **Group Behavior:** Bare links and plain forwarded media in approved groups are ignored — prefix with `/m`, `/l`, or `/yt` (or reply with `/m` / `/l`). In private DMs, bare URLs and forwarded Telegram files start automatically.
+> **Group Behavior:** Bare links sent in approved groups trigger a **Download This / Ignore** prompt (or run immediately with `/m`, `/l`, or `/yt`). Plain forwarded media without `/m` / `/l` (unless its caption contains a link) is ignored, while in private DMs bare URLs and forwarded Telegram files start automatically.
 
 ---
 
