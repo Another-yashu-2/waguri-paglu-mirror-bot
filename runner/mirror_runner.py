@@ -1260,6 +1260,205 @@ def gofile_error_text(status: str) -> str:
     return f"Gofile API error: {status or 'unknown'}"
 
 
+# ============================================================================
+# MEGA.NZ SOURCE HELPERS
+# ============================================================================
+
+def is_mega_host(host: str) -> bool:
+    h = (host or "").lower().removeprefix("www.")
+    return h in ("mega.nz", "mega.co.nz")
+
+
+def parse_mega_url(raw_url: str):
+    try:
+        u = urllib.parse.urlparse(raw_url)
+        if not is_mega_host(u.hostname or ""):
+            return None
+        canon_base = "https://mega.nz"
+        path = u.path or ""
+        frag = u.fragment or ""
+
+        m_file = re.match(r"^/file/([A-Za-z0-9_-]{4,})/?$", path)
+        if m_file:
+            fid = m_file.group(1)
+            key = re.split(r"[/?!]", frag.strip())[0] if frag else ""
+            if not key:
+                return {"type": "mega", "megaKind": "invalid_key", "id": fid, "key": "", "subId": "", "url": raw_url, "isFolder": False}
+            return {
+                "type": "mega",
+                "megaKind": "file",
+                "id": fid,
+                "key": key,
+                "subId": "",
+                "url": f"{canon_base}/file/{fid}#{key}",
+                "isFolder": False,
+            }
+
+        m_folder = re.match(r"^/folder/([A-Za-z0-9_-]{4,})(?:/(folder|file)/([A-Za-z0-9_-]{4,}))?/?$", path)
+        if m_folder:
+            fid = m_folder.group(1)
+            parts = [p for p in frag.strip().split("/") if p]
+            key = parts[0] if parts else ""
+            if not key:
+                return {"type": "mega", "megaKind": "invalid_key", "id": fid, "key": "", "subId": "", "url": raw_url, "isFolder": True}
+            sub_type = m_folder.group(2) or ""
+            sub_id = m_folder.group(3) or ""
+            if not sub_id and len(parts) >= 3 and parts[1] in ("folder", "file"):
+                sub_type, sub_id = parts[1], parts[2]
+            if sub_type == "file" and sub_id:
+                return {
+                    "type": "mega",
+                    "megaKind": "folder_file",
+                    "id": fid,
+                    "key": key,
+                    "subId": sub_id,
+                    "url": f"{canon_base}/folder/{fid}#{key}/file/{sub_id}",
+                    "isFolder": False,
+                }
+            kind = "subfolder" if sub_id else "folder"
+            suffix = f"/folder/{sub_id}" if sub_id else ""
+            return {
+                "type": "mega",
+                "megaKind": kind,
+                "id": fid,
+                "key": key,
+                "subId": sub_id,
+                "url": f"{canon_base}/folder/{fid}#{key}{suffix}",
+                "isFolder": True,
+            }
+
+        if frag.startswith("!"):
+            parts = frag[1:].split("!")
+            fid = parts[0].strip() if len(parts) > 0 else ""
+            key = parts[1].strip() if len(parts) > 1 else ""
+            if not fid or not key:
+                return {"type": "mega", "megaKind": "invalid_key", "id": fid, "key": "", "subId": "", "url": raw_url, "isFolder": False}
+            return {
+                "type": "mega",
+                "megaKind": "file",
+                "id": fid,
+                "key": key,
+                "subId": "",
+                "url": f"{canon_base}/file/{fid}#{key}",
+                "isFolder": False,
+            }
+
+        if frag.startswith("F!"):
+            parts = frag[2:].split("!")
+            fid = parts[0].strip() if len(parts) > 0 else ""
+            key = parts[1].strip() if len(parts) > 1 else ""
+            sub_id = parts[2].strip() if len(parts) > 2 else ""
+            if not fid or not key:
+                return {"type": "mega", "megaKind": "invalid_key", "id": fid, "key": "", "subId": "", "url": raw_url, "isFolder": True}
+            kind = "subfolder" if sub_id else "folder"
+            suffix = f"/folder/{sub_id}" if sub_id else ""
+            return {
+                "type": "mega",
+                "megaKind": kind,
+                "id": fid,
+                "key": key,
+                "subId": sub_id,
+                "url": f"{canon_base}/folder/{fid}#{key}{suffix}",
+                "isFolder": True,
+            }
+
+        if path.startswith(("/file", "/folder")):
+            return {"type": "mega", "megaKind": "invalid_key", "id": "", "key": "", "subId": "", "url": raw_url, "isFolder": False}
+    except Exception:
+        return None
+    return None
+
+
+def mega_api_error_text(code: int) -> str:
+    c = int(code)
+    if c in (-2, -15):
+        return "Invalid Mega.nz link or decryption key."
+    if c == -9:
+        return "Mega.nz file or folder does not exist (removed or expired)."
+    if c == -11:
+        return "Mega.nz link access denied or invalid decryption key."
+    if c == -16:
+        return "Mega.nz blocked this content for Terms of Service violations."
+    if c == -17:
+        return "Mega.nz transfer quota exceeded for this link; try again later."
+    if c == -18:
+        return "Mega.nz content is temporarily unavailable; try again shortly."
+    return f"Mega.nz API error ({c})."
+
+
+def _mega_b64_decode(val: str) -> bytes:
+    s = (val or "").strip().replace("-", "+").replace("_", "/").replace(",", "")
+    if not s:
+        return b""
+    s += "=" * ((4 - len(s) % 4) % 4)
+    return base64.b64decode(s)
+
+
+def _mega_xor_file_key(raw: bytes) -> bytes:
+    if len(raw) < 32:
+        return raw[:16]
+    return bytes(raw[i] ^ raw[i + 16] for i in range(16))
+
+
+def _mega_import_aes():
+    _prepare_pkg_paths()
+    for mod in ("Cryptodome.Cipher.AES", "Crypto.Cipher.AES"):
+        try:
+            return importlib.import_module(mod)
+        except ImportError:
+            pass
+    _pip_install_target(["pycryptodomex"], _PKG_TARGET)
+    return importlib.import_module("Cryptodome.Cipher.AES")
+
+
+def _mega_decrypt_node_key(key_str: str, shared_key: bytes, root_id: str = "") -> bytes:
+    AES = _mega_import_aes()
+    segs = [s for s in str(key_str or "").split("/") if ":" in s]
+    seg = next((s for s in segs if root_id and s.startswith(f"{root_id}:")), segs[0] if segs else "")
+    if not seg:
+        return b""
+    enc = _mega_b64_decode(seg.split(":", 1)[1])
+    if not enc or len(enc) % 16 != 0:
+        return b""
+    out = bytearray()
+    for off in range(0, len(enc), 16):
+        cipher = AES.new(shared_key, AES.MODE_CBC, b"\x00" * 16)
+        out.extend(cipher.decrypt(enc[off:off + 16]))
+    return bytes(out)
+
+
+def _mega_decrypt_attr(at_b64: str, key16: bytes):
+    AES = _mega_import_aes()
+    try:
+        enc = _mega_b64_decode(at_b64)
+        if not enc or len(enc) % 16 != 0:
+            return None
+        cipher = AES.new(key16, AES.MODE_CBC, b"\x00" * 16)
+        pt = cipher.decrypt(enc).decode("utf-8", "ignore").rstrip("\x00")
+        if pt.startswith('MEGA{"'):
+            return json.loads(pt[4:])
+    except Exception:
+        pass
+    return None
+
+
+def _mega_rpc(payload: list, folder_id: str = "", timeout: int = 25):
+    q = f"?id=0&n={urllib.parse.quote(folder_id)}" if folder_id else "?id=0"
+    req = urllib.request.Request(
+        f"https://g.api.mega.co.nz/cs{q}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": DEFAULT_UA},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    if isinstance(data, int) and data < 0:
+        raise RuntimeError(mega_api_error_text(data))
+    if isinstance(data, list) and data and isinstance(data[0], int) and data[0] < 0:
+        raise RuntimeError(mega_api_error_text(data[0]))
+    return data
+
+
 def md5_file(path: Path) -> str:
     h = hashlib.md5()
     with open(path, "rb") as f:
@@ -1291,6 +1490,10 @@ def resolve_download_url(raw_url: str) -> dict:
         pd = parse_pixeldrain_url(cur)
         if pd:
             return pd
+
+        mg = parse_mega_url(cur)
+        if mg and mg.get("megaKind") != "invalid_key":
+            return mg
 
         gd = parse_drive_url(cur)
         if gd:
@@ -1359,6 +1562,9 @@ def resolve_download_url(raw_url: str) -> dict:
                 pd2 = parse_pixeldrain_url(final_url)
                 if pd2:
                     return pd2
+                mg2 = parse_mega_url(final_url)
+                if mg2 and mg2.get("megaKind") != "invalid_key":
+                    return mg2
                 cur = final_url
             body = resp.read(262144).decode("utf-8", "ignore")
             blocked = detect_challenge_page(resp.headers, body)
@@ -2430,6 +2636,36 @@ def ensure_gallery_dl():
         _pip_install_target(["gallery-dl"], _PKG_TARGET)
         _prepare_pkg_paths()
         import gallery_dl  # noqa: F401
+
+
+_MEGA_LOCK = threading.Lock()
+
+
+def _find_megatools_cmd():
+    mt = shutil.which("megatools")
+    if mt:
+        return (mt, ["dl"])
+    md = shutil.which("megadl")
+    if md:
+        return (md, [])
+    return None
+
+
+def ensure_mega_tools():
+    """Install megatools CLI via apt lazily when downloading Mega.nz links; returns (bin, args) or None."""
+    with _MEGA_LOCK:
+        found = _find_megatools_cmd()
+        if found:
+            return found
+        try:
+            subprocess.run(["sudo", "apt-get", "update", "-qq"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(
+                ["sudo", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "-qq", "megatools"],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+        except Exception:
+            return _find_megatools_cmd()
+        return _find_megatools_cmd()
 
 
 def _normalize_downloaded_images(dest_dir: Path):
@@ -4950,7 +5186,7 @@ class Mirror:
         return bundle
 
     def resolve_item(self, item: dict) -> dict:
-        if item.get("_resolved") or item.get("type") in ("gdrive", "ytdl", "tg_media", "sf_folder", "gofile", "pixeldrain"):
+        if item.get("_resolved") or item.get("type") in ("gdrive", "ytdl", "tg_media", "sf_folder", "gofile", "pixeldrain", "mega"):
             return item
         target = item.get("sourceUrl") or item.get("url") or ""
         if not target:
@@ -4970,6 +5206,14 @@ class Mirror:
                 pd["name"] = item["name"]
             pd["_resolved"] = True
             return pd
+        mg = parse_mega_url(target)
+        if mg:
+            if mg.get("megaKind") == "invalid_key":
+                raise RuntimeError("Mega.nz link is missing its decryption key (the #key fragment at the end).")
+            if item.get("name") and not mg.get("name"):
+                mg["name"] = item["name"]
+            mg["_resolved"] = True
+            return mg
         tg = parse_telegram_post_url(target)
         if tg:
             tg["_resolved"] = True
@@ -4981,7 +5225,7 @@ class Mirror:
             return item
         try:
             resolved = resolve_download_url(target)
-            if resolved.get("type") in ("gdrive", "tg_media", "gofile", "pixeldrain"):
+            if resolved.get("type") in ("gdrive", "tg_media", "gofile", "pixeldrain", "mega"):
                 resolved["_resolved"] = True
                 return resolved
             if resolved.get("url"):
@@ -5776,6 +6020,394 @@ class Mirror:
             label=self.item_label(item),
         )
 
+    # ---------------- Mega.nz sources ----------------
+
+    @staticmethod
+    def _mega_cli_friendly_error(tail: str) -> str:
+        low = (tail or "").lower()
+        if "509" in low or "402" in low or "quota" in low or "bandwidth" in low:
+            return "Mega.nz transfer quota exceeded for this link/IP; try again later."
+        if "enoent" in low or "not found" in low or "object not found" in low or "doesn't exist" in low:
+            return "Mega.nz file or folder does not exist (removed or expired)."
+        if "eblocked" in low or "terms of service" in low:
+            return "Mega.nz blocked this content for Terms of Service violations."
+        if "key" in low and ("invalid" in low or "decrypt" in low or "length" in low):
+            return "Invalid Mega.nz decryption key or malformed link."
+        return tail.strip()[:280] if tail.strip() else "megatools download failed."
+
+    @staticmethod
+    def _mega_stage_bytes(stage_dir: Path) -> int:
+        total = 0
+        try:
+            for p in stage_dir.rglob("*"):
+                if not p.is_file():
+                    continue
+                st = p.stat()
+                total += min(st.st_size, st.st_blocks * 512) if st.st_blocks > 0 else st.st_size
+        except OSError:
+            pass
+        return total
+
+    def _mega_run_cli(self, bin_info: tuple, canonical_url: str, stage_dir: Path, label: str, expected_total: int):
+        global cancelled
+        exe, prefix_args = bin_info
+        cmd = [exe, *prefix_args, "--path", f"{stage_dir}/", canonical_url]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=False,
+            start_new_session=True,
+        )
+
+        cli_state = {"pct": 0.0}
+        log_tail = []
+
+        def drain_stream():
+            if not proc.stdout:
+                return
+            buf = bytearray()
+            while True:
+                ch = proc.stdout.read(1)
+                if not ch:
+                    break
+                if ch in (b"\r", b"\n"):
+                    line = buf.decode("utf-8", "replace").strip()
+                    buf.clear()
+                    if not line:
+                        continue
+                    m_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", line)
+                    if m_pct:
+                        try:
+                            cli_state["pct"] = min(99.9, float(m_pct.group(1)))
+                        except ValueError:
+                            pass
+                    else:
+                        log_tail.append(line)
+                        if len(log_tail) > 25:
+                            del log_tail[0]
+                else:
+                    if len(buf) < 4096:
+                        buf.extend(ch)
+            if buf:
+                tail_ln = buf.decode("utf-8", "replace").strip()
+                if tail_ln:
+                    log_tail.append(tail_ln)
+
+        reader = threading.Thread(target=drain_stream, daemon=True)
+        reader.start()
+
+        prev_bytes = 0
+        prev_t = time.time()
+        try:
+            while proc.poll() is None:
+                if cancelled:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except Exception:
+                        proc.terminate()
+                    try:
+                        proc.wait(timeout=8)
+                    except Exception:
+                        proc.kill()
+                    raise InterruptedError("Cancelled by user")
+                now = time.time()
+                cur_bytes = self._mega_stage_bytes(stage_dir)
+                dt = max(0.001, now - prev_t)
+                spd = max(0.0, (cur_bytes - prev_bytes) / dt)
+                prev_bytes = cur_bytes
+                prev_t = now
+                pct = (
+                    min(99.9, 100.0 * cur_bytes / expected_total)
+                    if expected_total > 0 and cur_bytes > 0
+                    else cli_state["pct"]
+                )
+                eta = ((expected_total - cur_bytes) / spd) if spd > 0 and expected_total > cur_bytes else None
+                self.tick(label, "Downloading (Mega)..", pct, cur_bytes, expected_total, spd, eta, "MegaTools")
+                time.sleep(1.0)
+        finally:
+            reader.join(timeout=2)
+
+        if cancelled:
+            raise InterruptedError("Cancelled by user")
+        if proc.returncode != 0:
+            raise RuntimeError(self._mega_cli_friendly_error("\n".join(log_tail[-8:])))
+
+    def _mega_stream_file(
+        self,
+        dl_url: str,
+        raw_key: bytes,
+        out_path: Path,
+        expected_size: int,
+        label: str,
+        progress_ctx: dict = None,
+    ) -> Path:
+        global cancelled
+        AES = _mega_import_aes()
+        if len(raw_key) < 32:
+            raise RuntimeError("Invalid Mega.nz file key length.")
+        aes_key = _mega_xor_file_key(raw_key)
+        nonce8 = raw_key[16:24]
+        cipher = AES.new(aes_key, AES.MODE_CTR, nonce=nonce8, initial_value=0)
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        part = out_path.with_name(out_path.name + ".part")
+        part.unlink(missing_ok=True)
+
+        req = urllib.request.Request(dl_url, headers={"User-Agent": DEFAULT_UA})
+        done = 0
+        prev_t = time.time()
+        prev_bytes = 0
+        ctx = progress_ctx or {"done_base": 0, "total_all": expected_size}
+        total_all = int(ctx.get("total_all") or expected_size or 0)
+        done_base = int(ctx.get("done_base") or 0)
+
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            clen = 0
+            try:
+                clen = int(resp.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                clen = 0
+            file_tot = expected_size or clen
+            if total_all <= 0 and file_tot > 0:
+                total_all = file_tot
+            with open(part, "wb") as fp:
+                while True:
+                    if cancelled:
+                        part.unlink(missing_ok=True)
+                        raise InterruptedError("Cancelled by user")
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    fp.write(cipher.decrypt(chunk))
+                    done += len(chunk)
+                    now = time.time()
+                    if now - prev_t >= 0.8:
+                        spd = (done - prev_bytes) / max(0.001, now - prev_t)
+                        cum = done_base + done
+                        pct = min(99.9, 100.0 * cum / total_all) if total_all > 0 else 0.0
+                        eta = ((total_all - cum) / spd) if spd > 0 and total_all > cum else None
+                        self.tick(label, "Downloading (Mega)..", pct, cum, total_all, spd, eta, "Mega Direct")
+                        prev_t = now
+                        prev_bytes = done
+        if not part.is_file() or part.stat().st_size <= 0:
+            part.unlink(missing_ok=True)
+            raise RuntimeError(f"Mega download produced an empty file: {out_path.name}")
+        if expected_size > 0 and part.stat().st_size != expected_size:
+            raise RuntimeError(f"Mega download incomplete ({part.stat().st_size} of {expected_size} bytes).")
+        part.replace(out_path)
+        ctx["done_base"] = done_base + done
+        return out_path
+
+    def _mega_python_download(self, parsed: dict, stage_dir: Path, label: str, expected_total: int, item: dict) -> str:
+        """Pure-Python fallback & selective subnode downloader for Mega.nz files and folders."""
+        global cancelled
+        for p in list(stage_dir.iterdir()):
+            if p.is_file():
+                p.unlink(missing_ok=True)
+            elif p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+
+        kind = parsed.get("megaKind") or "file"
+        if kind == "file":
+            raw_key = _mega_b64_decode(parsed.get("key") or "")
+            aes_key = _mega_xor_file_key(raw_key)
+            if len(aes_key) != 16:
+                raise RuntimeError("Invalid Mega.nz file decryption key.")
+            res = _mega_rpc([{"a": "g", "g": 1, "p": parsed["id"]}])
+            info = res[0] if isinstance(res, list) and res and isinstance(res[0], dict) else None
+            if not info or not info.get("g"):
+                raise RuntimeError("Mega.nz did not return a download stream URL (file may require an account or exceeded quota).")
+            attr = _mega_decrypt_attr(info.get("at") or "", aes_key)
+            fname = (attr or {}).get("n") or item.get("name") or f"mega_{parsed['id']}.bin"
+            safe_name = re.sub(r'[/\\?%*:|"<>]', "_", str(fname)).strip() or f"mega_{parsed['id']}.bin"
+            fsize = int(info.get("s") or expected_total or 0)
+            self._mega_stream_file(info["g"], raw_key, stage_dir / safe_name, fsize, safe_name)
+            return safe_name
+
+        # Folder root, subfolder, or single file inside a shared folder
+        shared_key = _mega_b64_decode(parsed.get("key") or "")[:16]
+        if len(shared_key) != 16:
+            raise RuntimeError("Invalid Mega.nz folder decryption key.")
+        res = _mega_rpc([{"a": "f", "c": 1, "ca": 1, "r": 1}], folder_id=parsed["id"])
+        first = res[0] if isinstance(res, list) and res and isinstance(res[0], dict) else {}
+        nodes = first.get("f") or []
+        if not nodes:
+            raise RuntimeError("This Mega.nz folder is empty or unavailable.")
+
+        by_id = {n["h"]: n for n in nodes if isinstance(n, dict) and n.get("h")}
+        children = {}
+        for n in nodes:
+            if isinstance(n, dict) and n.get("h") and n.get("p"):
+                children.setdefault(n["p"], []).append(n)
+
+        sub_id = parsed.get("subId") or ""
+        if kind == "folder_file" and sub_id:
+            node = by_id.get(sub_id)
+            if not node or node.get("t") != 0:
+                raise RuntimeError("Target file was not found inside this Mega.nz folder.")
+            raw_key = _mega_decrypt_node_key(node.get("k") or "", shared_key, parsed["id"])
+            attr = _mega_decrypt_attr(node.get("a") or "", _mega_xor_file_key(raw_key)) if raw_key else None
+            fname = (attr or {}).get("n") or item.get("name") or f"mega_{sub_id}.bin"
+            safe_name = re.sub(r'[/\\?%*:|"<>]', "_", str(fname)).strip() or f"mega_{sub_id}.bin"
+            dl_res = _mega_rpc([{"a": "g", "g": 1, "n": sub_id}], folder_id=parsed["id"])
+            dl_info = dl_res[0] if isinstance(dl_res, list) and dl_res and isinstance(dl_res[0], dict) else None
+            if not dl_info or not dl_info.get("g"):
+                raise RuntimeError("Mega.nz did not return a download URL for the selected folder file.")
+            fsize = int(node.get("s") or dl_info.get("s") or expected_total or 0)
+            self._mega_stream_file(dl_info["g"], raw_key, stage_dir / safe_name, fsize, safe_name)
+            return safe_name
+
+        root_node = (
+            (sub_id and by_id.get(sub_id))
+            or next((n for n in nodes if n.get("t") == 1 and n.get("p") not in by_id), None)
+            or next((n for n in nodes if n.get("t") == 1), None)
+        )
+        if not root_node:
+            raise RuntimeError("Could not locate target Mega.nz folder root.")
+        root_key = _mega_decrypt_node_key(root_node.get("k") or "", shared_key, parsed["id"])
+        root_attr = _mega_decrypt_attr(root_node.get("a") or "", root_key[:16]) if root_key else None
+        folder_name = (root_attr or {}).get("n") or item.get("name") or f"Mega_{parsed['id']}"
+
+        # Collect (node, rel_parts) via BFS under target root
+        file_plan = []
+        queue = [(root_node["h"], [])]
+        seen = set()
+        while queue:
+            cur_id, rel_parts = queue.pop(0)
+            if cur_id in seen:
+                continue
+            seen.add(cur_id)
+            for ch in children.get(cur_id, []):
+                if ch.get("t") == 0:
+                    raw_key = _mega_decrypt_node_key(ch.get("k") or "", shared_key, parsed["id"])
+                    attr = _mega_decrypt_attr(ch.get("a") or "", _mega_xor_file_key(raw_key)) if raw_key else None
+                    fname = (attr or {}).get("n") or f"mega_{ch['h']}.bin"
+                    safe_fn = re.sub(r'[/\\?%*:|"<>]', "_", str(fname)).strip() or f"mega_{ch['h']}.bin"
+                    file_plan.append((ch, raw_key, Path(*rel_parts) / safe_fn if rel_parts else Path(safe_fn)))
+                elif ch.get("t") == 1:
+                    sub_key = _mega_decrypt_node_key(ch.get("k") or "", shared_key, parsed["id"])
+                    sub_attr = _mega_decrypt_attr(ch.get("a") or "", sub_key[:16]) if sub_key else None
+                    sname = (sub_attr or {}).get("n") or ch["h"]
+                    safe_dn = re.sub(r'[/\\?%*:|"<>]', "_", str(sname)).strip() or ch["h"]
+                    queue.append((ch["h"], [*rel_parts, safe_dn]))
+
+        if not file_plan:
+            raise RuntimeError("This Mega.nz folder contains no downloadable files.")
+
+        total_bytes = sum(int(ch.get("s") or 0) for ch, _, _ in file_plan) or expected_total
+        progress_ctx = {"done_base": 0, "total_all": total_bytes}
+        total_cnt = len(file_plan)
+        for idx_f, (ch, raw_key, rel_p) in enumerate(file_plan, 1):
+            if cancelled:
+                raise InterruptedError("Cancelled by user")
+            dl_res = _mega_rpc([{"a": "g", "g": 1, "n": ch["h"]}], folder_id=parsed["id"])
+            dl_info = dl_res[0] if isinstance(dl_res, list) and dl_res and isinstance(dl_res[0], dict) else None
+            if not dl_info or not dl_info.get("g"):
+                raise RuntimeError(f"Mega.nz did not return a download stream for {rel_p.name}.")
+            target_out = stage_dir / rel_p
+            if target_out.exists():
+                target_out = target_out.with_name(f"{target_out.stem}_{idx_f}{target_out.suffix}")
+            item_lbl = f"[{idx_f}/{total_cnt}] {rel_p.name}" if total_cnt > 1 else rel_p.name
+            self._mega_stream_file(dl_info["g"], raw_key, target_out, int(ch.get("s") or 0), item_lbl, progress_ctx=progress_ctx)
+        return folder_name
+
+    def _mega_finalize_output(self, stage_dir: Path, dest_dir: Path, is_folder: bool, preferred_name: str, fallback_id: str) -> Path:
+        files = sorted(
+            [
+                p for p in stage_dir.rglob("*")
+                if p.is_file()
+                and not p.name.startswith(".megatemp")
+                and not p.name.endswith((".part", ".tmp"))
+                and p.stat().st_size > 0
+            ],
+            key=lambda p: str(p),
+        )
+        if not files:
+            raise RuntimeError("Mega.nz download finished without producing any files.")
+
+        if not is_folder:
+            f = files[0]
+            custom = self.single_name()
+            if custom:
+                has_ext = "." in Path(custom).name and len(Path(custom).suffix) <= 10
+                target_name = custom if has_ext else f"{custom}{f.suffix}"
+            else:
+                target_name = f.name
+            safe_name = re.sub(r'[/\\?%*:|"<>]', "_", target_name).strip() or f.name
+            out_file = dest_dir / safe_name
+            if out_file.exists():
+                out_file = dest_dir / f"{out_file.stem}_{self.idx + 1}{out_file.suffix}"
+            shutil.move(str(f), str(out_file))
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            return out_file
+
+        # Unwrap redundant single top-level subfolder if megatools already nested the folder name
+        top_entries = [p for p in stage_dir.iterdir() if not p.name.startswith(".megatemp") and not p.name.endswith((".part", ".tmp"))]
+        subdirs = [p for p in top_entries if p.is_dir()]
+        top_files = [p for p in top_entries if p.is_file()]
+        default_dir = preferred_name or (subdirs[0].name if len(subdirs) == 1 and not top_files else f"Mega_{fallback_id}")
+        raw_root = self.single_name() or default_dir
+        safe_root = re.sub(r'[/\\?%*:|"<>]', "_", raw_root).strip() or f"Mega_{fallback_id}"
+        out_root = dest_dir / safe_root
+        if out_root.exists():
+            out_root = dest_dir / f"{safe_root}_{self.idx + 1}"
+
+        if len(subdirs) == 1 and not top_files:
+            shutil.move(str(subdirs[0]), str(out_root))
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        else:
+            stage_dir.rename(out_root)
+        return out_root
+
+    def mega_download_item(self, item: dict, dest_dir: Path) -> Path:
+        url = item.get("url") or item.get("sourceUrl") or ""
+        parsed = parse_mega_url(url)
+        if not parsed:
+            raise RuntimeError("Unsupported or invalid Mega.nz URL.")
+        if parsed.get("megaKind") == "invalid_key":
+            raise RuntimeError("Mega.nz link is missing its decryption key (the #key fragment at the end).")
+
+        is_folder = bool(parsed.get("isFolder"))
+        total_hint = int(item.get("size") or 0)
+        label = self.single_name() or item.get("name") or f"Mega_{parsed['id']}"
+        stage_dir = dest_dir / f"mega_{self.idx}"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        preferred_name = str(item.get("name") or "").strip()
+
+        use_python_primary = parsed.get("megaKind") in ("folder_file", "subfolder")
+        cli_bin = None if use_python_primary else ensure_mega_tools()
+
+        if cli_bin and not use_python_primary:
+            self.tick(label, "Downloading (Mega)..", 0.0, 0, total_hint, 0, None, "MegaTools", force=True)
+            try:
+                self._mega_run_cli(cli_bin, parsed["url"], stage_dir, label, total_hint)
+                return self._mega_finalize_output(stage_dir, dest_dir, is_folder, preferred_name, parsed["id"])
+            except InterruptedError:
+                raise
+            except Exception as cli_err:
+                # Fall back cleanly to Python Mega RPC + AES-CTR stream downloader if megatools hit an edge case
+                self.tick(label, "Retrying (Direct Mega)..", 0.0, 0, total_hint, 0, None, "Mega Direct", force=True)
+                try:
+                    py_name = self._mega_python_download(parsed, stage_dir, label, total_hint, item)
+                    return self._mega_finalize_output(stage_dir, dest_dir, is_folder, py_name or preferred_name, parsed["id"])
+                except InterruptedError:
+                    raise
+                except Exception as py_err:
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    py_msg = str(py_err)
+                    if any(w in py_msg.lower() for w in ("quota", "does not exist", "blocked", "decryption key", "error")):
+                        raise RuntimeError(py_msg)
+                    raise cli_err
+
+        self.tick(label, "Downloading (Mega)..", 0.0, 0, total_hint, 0, None, "Mega Direct", force=True)
+        try:
+            py_name = self._mega_python_download(parsed, stage_dir, label, total_hint, item)
+            return self._mega_finalize_output(stage_dir, dest_dir, is_folder, py_name or preferred_name, parsed["id"])
+        except Exception:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
+
     def acquire_local(self, item: dict, dest_dir: Path) -> Path:
         """Downloads an item to local disk (used for extract/zip modes, yt-dlp, Telegram media, and URL items)."""
         item = self.resolve_item(item)
@@ -5783,6 +6415,8 @@ class Mirror:
             return self.gofile_download_item(item, dest_dir)
         if item.get("type") == "pixeldrain":
             return self.pixeldrain_download_item(item, dest_dir)
+        if item.get("type") == "mega":
+            return self.mega_download_item(item, dest_dir)
         if item.get("type") == "sf_folder":
             return self.sf_folder_download(item, dest_dir)
         if item.get("type") == "tg_media":

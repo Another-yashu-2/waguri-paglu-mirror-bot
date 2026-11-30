@@ -41,6 +41,7 @@ flowchart LR
 - **Google Drive Links:** Single files and recursive folders, including public fallback downloads when unauthenticated.
 - **Telegram Media & `t.me` Posts:** Forwarded/replied files up to **4 GB** downloaded over MTProto via Kurigram.
 - **Gofile:** Files and recursive folders via Gofile API with `1 MiB` chunked multi-try streaming.
+- **Mega.nz:** Public files (`/file/<id>#<key>` & legacy `#!`) and folders (`/folder/<id>#<key>` & `#F!`, including subfolder and `/folder/.../file/<nodeId>` links) with Cloudflare Web Crypto metadata inspection (`g.api.mega.co.nz/cs`) and `megatools` CLI + Python AES-CTR fallback downloading.
 - **Pixeldrain:** Files (`/u/`), lists (`/l/`), and filesystems (`/d/`) across all 7 official domains (`pixeldrain.com`, `pixeldrain.net`, `pixeldra.in`, `pixeldrain.nl`, `pixeldrain.biz`, `pixeldrain.tech`, `pixeldrain.dev`) with automatic `.net` → `.com` fallback, SHA-256 checks, and optional API key support (`-x4` guest / `-x8` authenticated).
 - **SourceForge:** Direct files, `/latest`, folders, and Cloudflare-challenged mirror pages via cookie-jar fallback resolution.
 

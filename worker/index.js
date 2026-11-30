@@ -1270,6 +1270,10 @@ function buildTaskMenuMessage(task) {
     if (pdCount > 0) {
       extras += `\n✓ <b>Pixeldrain:</b> <code>${pdCount} link(s)</code>`;
     }
+    const mgCount = task.items.filter(i => i.type === 'mega').length;
+    if (mgCount > 0) {
+      extras += `\n✓ <b>Mega.nz:</b> <code>${mgCount} link(s)</code>`;
+    }
   } else if (task.isYtdl) {
     extras += `\n✓ <b>Title:</b> <code>${escapeHtml(truncate(task.detectedName || 'Media Link', 64))}</code>`;
     const metaParts = [];
@@ -1320,6 +1324,17 @@ function buildTaskMenuMessage(task) {
     }
     if (task.isFolder && task.pdChildrenCount > 0) {
       extras += `\n✓ <b>Items:</b> <code>${task.pdChildrenCount}</code>`;
+    }
+  } else if (task.isMegaSource) {
+    extras += `\n✓ <b>Source:</b> Mega.nz ${task.isFolder ? 'Folder' : 'File'}`;
+    if (task.detectedName) {
+      extras += `\n✓ <b>Name:</b> <code>${escapeHtml(truncate(task.detectedName, 56))}</code>`;
+    }
+    if (task.fileSize > 0) {
+      extras += `\n✓ <b>Size:</b> <code>${fmtBytes(task.fileSize)}</code>`;
+    }
+    if (task.isFolder && task.megaChildrenCount > 0) {
+      extras += `\n✓ <b>Items:</b> <code>${task.megaChildrenCount}</code>`;
     }
   } else if (task.resolvedVia) {
     extras += `\n✓ <b>Extracted:</b> ${escapeHtml(task.resolvedVia)}`;
@@ -4465,6 +4480,7 @@ async function startTaskFromUrls(chatId, userId, username, replyToMsgId, urls, e
       const isSfFolder = resolved.kind === 'sf_folder';
       const isGofileSource = resolved.kind === 'gofile';
       const isPixeldrainSource = resolved.kind === 'pixeldrain';
+      const isMegaSource = resolved.kind === 'mega';
       const fileUrl = resolved.finalUrl;
 
       let duplicateExists = false;
@@ -4496,14 +4512,16 @@ async function startTaskFromUrls(chatId, userId, username, replyToMsgId, urls, e
               ? resolved.gofileInfo
               : isPixeldrainSource
                 ? resolved.pdInfo
-                : {
-                    type: 'url',
-                    url: fileUrl,
-                    sourceUrl: resolved.sourceUrl || '',
-                    resolvedVia: resolved.resolvedVia || '',
-                    name: verification.fileName,
-                    size: verification.sizeBytes || 0
-                  };
+                : isMegaSource
+                  ? resolved.megaInfo
+                  : {
+                      type: 'url',
+                      url: fileUrl,
+                      sourceUrl: resolved.sourceUrl || '',
+                      resolvedVia: resolved.resolvedVia || '',
+                      name: verification.fileName,
+                      size: verification.sizeBytes || 0
+                    };
 
       task = {
         taskId,
@@ -4530,6 +4548,9 @@ async function startTaskFromUrls(chatId, userId, username, replyToMsgId, urls, e
         isPixeldrainSource,
         pdKind: isPixeldrainSource ? (resolved.pdInfo?.pdKind || 'file') : '',
         pdChildrenCount: isPixeldrainSource ? (resolved.pdInfo?.childrenCount || 0) : 0,
+        isMegaSource,
+        megaKind: isMegaSource ? (resolved.megaInfo?.megaKind || 'file') : '',
+        megaChildrenCount: isMegaSource ? (resolved.megaInfo?.childrenCount || 0) : 0,
         resolvedVia: resolved.resolvedVia || '',
         detectedName: verification.fileName,
         customName: '',
@@ -4598,6 +4619,18 @@ async function startTaskFromUrls(chatId, userId, username, replyToMsgId, urls, e
           name: guessNameFromUrl(u)
         };
       }
+      const mg = parseMegaUrl(u);
+      if (mg && mg.kind !== 'invalid_key') {
+        return {
+          type: 'mega',
+          megaKind: mg.kind,
+          id: mg.id,
+          subId: mg.subId || '',
+          url: mg.url,
+          isFolder: mg.kind === 'folder',
+          name: guessNameFromUrl(mg.url)
+        };
+      }
       return { type: 'url', url: u, name: guessNameFromUrl(u) };
     });
 
@@ -4630,6 +4663,9 @@ async function startTaskFromUrls(chatId, userId, username, replyToMsgId, urls, e
       isPixeldrainSource: items.some(i => i.type === 'pixeldrain'),
       pdKind: '',
       pdChildrenCount: 0,
+      isMegaSource: items.some(i => i.type === 'mega'),
+      megaKind: '',
+      megaChildrenCount: 0,
       ytQuality: batchAutoNonLong ? 'best' : (profile.ytQuality || 'best'),
       ytContainer: batchAutoNonLong ? 'mp4' : (profile.ytContainer || 'mp4'),
       ytSubs: false,
@@ -8031,7 +8067,7 @@ async function sendHelpScreen(chatId, userId, env, opts = {}) {
   const text =
     `<blockquote><b>Cloud Mirror &amp; Leech Engine — Help &amp; Guide</b></blockquote>\n\n` +
     `<b>Mirror &amp; Leech Commands</b>\n\n` +
-    `<code>/m &lt;url&gt;</code> — Mirror direct links, Drive links, Gofile, SourceForge, <code>t.me</code> posts, or reply <code>/m</code> to any file\n\n` +
+    `<code>/m &lt;url&gt;</code> — Mirror direct links, Drive links, Mega.nz, Gofile, Pixeldrain, SourceForge, <code>t.me</code> posts, or reply <code>/m</code> to any file\n\n` +
     `<code>/leech &lt;url&gt;</code> (<code>/l</code>) — Leech files straight to Telegram (auto-splits files &gt; 2 GB into <code>1.95 GB</code> parts)\n\n` +
     `<code>/yt &lt;url&gt;</code> — Download videos, audio, or playlists (YouTube, Instagram, TikTok, X, etc.)\n\n` +
     `<b>Account &amp; Preferences</b>\n\n` +
@@ -8775,6 +8811,380 @@ async function inspectPixeldrainLink(pdInfo, env) {
   }
 }
 
+function isMegaHost(host) {
+  const h = String(host || '').toLowerCase().replace(/^www\./, '');
+  return h === 'mega.nz' || h === 'mega.co.nz';
+}
+
+function parseMegaUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (!isMegaHost(u.hostname)) return null;
+    const canonBase = 'https://mega.nz';
+    const path = u.pathname || '';
+    const hash = u.hash || '';
+
+    // Modern file: https://mega.nz/file/<id>#<key>
+    const mFile = path.match(/^\/file\/([A-Za-z0-9_-]{4,})\/?$/);
+    if (mFile) {
+      const id = mFile[1];
+      const key = hash.replace(/^#/, '').split(/[/?!]/)[0].trim();
+      if (!key) {
+        return { kind: 'invalid_key', id, key: '', subId: '', url: u.toString() };
+      }
+      return { kind: 'file', id, key, subId: '', url: `${canonBase}/file/${id}#${key}` };
+    }
+
+    // Modern folder (with optional /folder/<subId> or /file/<subId>): https://mega.nz/folder/<id>#<key>[/folder|<file>/<subId>]
+    const mFolder = path.match(/^\/folder\/([A-Za-z0-9_-]{4,})(?:\/(folder|file)\/([A-Za-z0-9_-]{4,}))?\/?$/);
+    if (mFolder) {
+      const id = mFolder[1];
+      const rawFrag = hash.replace(/^#/, '');
+      const [keyPart, ...restParts] = rawFrag.split('/').filter(Boolean);
+      const key = (keyPart || '').trim();
+      if (!key) {
+        return { kind: 'invalid_key', id, key: '', subId: '', url: u.toString() };
+      }
+      let subType = mFolder[2] || '';
+      let subId = mFolder[3] || '';
+      if (!subId && restParts.length >= 2 && (restParts[0] === 'folder' || restParts[0] === 'file')) {
+        subType = restParts[0];
+        subId = restParts[1];
+      }
+      if (subType === 'file' && subId) {
+        return { kind: 'folder_file', id, key, subId, url: `${canonBase}/folder/${id}#${key}/file/${subId}` };
+      }
+      const suffix = subId ? `/folder/${subId}` : '';
+      return { kind: 'folder', id, key, subId, url: `${canonBase}/folder/${id}#${key}${suffix}` };
+    }
+
+    // Legacy file / folder hash links: #!<id>!<key> and #F!<id>!<key>[!<subId>]
+    if (hash.startsWith('#!')) {
+      const parts = hash.slice(2).split('!');
+      const id = (parts[0] || '').trim();
+      const key = (parts[1] || '').trim();
+      if (!id || !key) {
+        return { kind: 'invalid_key', id, key: '', subId: '', url: u.toString() };
+      }
+      return { kind: 'file', id, key, subId: '', url: `${canonBase}/file/${id}#${key}` };
+    }
+    if (hash.startsWith('#F!')) {
+      const parts = hash.slice(3).split('!');
+      const id = (parts[0] || '').trim();
+      const key = (parts[1] || '').trim();
+      const subId = (parts[2] || '').trim();
+      if (!id || !key) {
+        return { kind: 'invalid_key', id, key: '', subId: '', url: u.toString() };
+      }
+      const suffix = subId ? `/folder/${subId}` : '';
+      return { kind: 'folder', id, key, subId, url: `${canonBase}/folder/${id}#${key}${suffix}` };
+    }
+
+    if (path.startsWith('/file') || path.startsWith('/folder')) {
+      return { kind: 'invalid_key', id: '', key: '', subId: '', url: u.toString() };
+    }
+  } catch (_) {}
+  return null;
+}
+
+function megaBase64UrlDecode(str) {
+  let s = String(str || '').trim().replace(/-/g, '+').replace(/_/g, '/').replace(/,/g, '');
+  while (s.length % 4 !== 0) s += '=';
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function megaXorFileKey(rawKey) {
+  if (rawKey.length < 32) return rawKey.slice(0, 16);
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) out[i] = rawKey[i] ^ rawKey[i + 16];
+  return out;
+}
+
+async function megaAesCbcDecryptRawZeroIv(cipherBytes, keyBytes) {
+  if (!cipherBytes?.length || cipherBytes.length % 16 !== 0 || keyBytes.length !== 16) return null;
+  const cryptoKey = await crypto.subtle.importKey('raw', keyBytes, 'AES-CBC', false, ['encrypt', 'decrypt']);
+  const lastBlock = cipherBytes.subarray(cipherBytes.length - 16);
+  const padEnc = await crypto.subtle.encrypt({ name: 'AES-CBC', iv: lastBlock }, cryptoKey, new Uint8Array(0));
+  const combined = new Uint8Array(cipherBytes.length + 16);
+  combined.set(cipherBytes, 0);
+  combined.set(new Uint8Array(padEnc).subarray(0, 16), cipherBytes.length);
+  const pt = await crypto.subtle.decrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, cryptoKey, combined);
+  return new Uint8Array(pt);
+}
+
+async function megaDecryptNodeKey(keyStr, sharedKey, rootId = '') {
+  const segs = String(keyStr || '').split('/').filter(Boolean);
+  const seg = (rootId && segs.find(s => s.startsWith(`${rootId}:`))) || segs[0] || '';
+  const idx = seg.indexOf(':');
+  if (idx === -1) return null;
+  const enc = megaBase64UrlDecode(seg.slice(idx + 1));
+  if (!enc.length || enc.length % 16 !== 0) return null;
+  const out = new Uint8Array(enc.length);
+  for (let off = 0; off < enc.length; off += 16) {
+    const dec = await megaAesCbcDecryptRawZeroIv(enc.subarray(off, off + 16), sharedKey);
+    if (!dec) return null;
+    out.set(dec, off);
+  }
+  return out;
+}
+
+async function megaDecryptAttr(atB64, keyBytes16) {
+  try {
+    const enc = megaBase64UrlDecode(atB64);
+    const pt = await megaAesCbcDecryptRawZeroIv(enc, keyBytes16);
+    if (!pt) return null;
+    const text = new TextDecoder().decode(pt).replace(/\0+$/g, '');
+    if (!text.startsWith('MEGA{"')) return null;
+    return JSON.parse(text.slice(4));
+  } catch (_) {
+    return null;
+  }
+}
+
+function megaApiErrorText(code) {
+  switch (Number(code)) {
+    case -2:
+    case -15:
+      return 'Invalid Mega.nz link or encryption key.';
+    case -9:
+      return 'Mega.nz file or folder does not exist (removed or expired).';
+    case -11:
+      return 'Mega.nz link access denied or decryption key invalid.';
+    case -16:
+      return 'Mega.nz blocked this file/folder for Terms of Service violations.';
+    case -17:
+      return 'Mega.nz account transfer quota exceeded for this resource.';
+    case -18:
+      return 'Mega.nz resource is temporarily unavailable; try again shortly.';
+    default:
+      return `Mega.nz API returned error code ${code}.`;
+  }
+}
+
+async function inspectMegaLink(megaInfo) {
+  if (!megaInfo || megaInfo.kind === 'invalid_key') {
+    return { valid: false, reason: 'Mega.nz link is missing its decryption key (the #key fragment at the end).' };
+  }
+  const isFolderRoot = megaInfo.kind === 'folder';
+  try {
+    if (megaInfo.kind === 'file') {
+      const rawKey = megaBase64UrlDecode(megaInfo.key);
+      const aesKey = megaXorFileKey(rawKey);
+      if (aesKey.length !== 16) {
+        return { valid: false, reason: 'Invalid Mega.nz file decryption key.' };
+      }
+      const res = await fetchWithTimeout(
+        'https://g.api.mega.co.nz/cs?id=0',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'User-Agent': DEFAULT_UA },
+          body: JSON.stringify([{ a: 'g', p: megaInfo.id }])
+        },
+        8000
+      );
+      const data = await res.json().catch(() => null);
+      if (typeof data === 'number' && data < 0) {
+        return { valid: false, reason: megaApiErrorText(data) };
+      }
+      const first = Array.isArray(data) ? data[0] : null;
+      if (typeof first === 'number' && first < 0) {
+        return { valid: false, reason: megaApiErrorText(first) };
+      }
+      if (!first || typeof first !== 'object' || !first.at) {
+        throw new Error('Unexpected Mega API response');
+      }
+      const attr = await megaDecryptAttr(first.at, aesKey);
+      if (!attr?.n) {
+        return { valid: false, reason: 'Failed to decrypt Mega.nz file metadata (invalid key or corrupted link).' };
+      }
+      const sizeBytes = Number(first.s || 0);
+      const fileName = String(attr.n).trim() || `mega_${megaInfo.id}`;
+      return {
+        valid: true,
+        fileName,
+        sizeBytes,
+        contentType: 'application/octet-stream',
+        isFolder: false,
+        resolvedVia: 'Mega.nz API',
+        megaMeta: {
+          type: 'mega',
+          megaKind: 'file',
+          id: megaInfo.id,
+          subId: '',
+          url: megaInfo.url,
+          name: fileName,
+          size: sizeBytes,
+          isFolder: false,
+          childrenCount: 0
+        }
+      };
+    }
+
+    // Shared folder or /folder/.../file/<subId>
+    const sharedKey = megaBase64UrlDecode(megaInfo.key).slice(0, 16);
+    if (sharedKey.length !== 16) {
+      return { valid: false, reason: 'Invalid Mega.nz folder decryption key.' };
+    }
+    const res = await fetchWithTimeout(
+      `https://g.api.mega.co.nz/cs?id=0&n=${encodeURIComponent(megaInfo.id)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'User-Agent': DEFAULT_UA },
+        body: JSON.stringify([{ a: 'f', c: 1, ca: 1, r: 1 }])
+      },
+      8000
+    );
+    const data = await res.json().catch(() => null);
+    if (typeof data === 'number' && data < 0) {
+      return { valid: false, reason: megaApiErrorText(data) };
+    }
+    const first = Array.isArray(data) ? data[0] : null;
+    if (typeof first === 'number' && first < 0) {
+      return { valid: false, reason: megaApiErrorText(first) };
+    }
+    const nodes = Array.isArray(first?.f) ? first.f : null;
+    if (!nodes || !nodes.length) {
+      return { valid: false, reason: 'This Mega.nz folder appears empty or unavailable.' };
+    }
+
+    const byId = new Map();
+    const childrenMap = new Map();
+    for (const n of nodes) {
+      if (!n || !n.h) continue;
+      byId.set(n.h, n);
+      if (n.p) {
+        if (!childrenMap.has(n.p)) childrenMap.set(n.p, []);
+        childrenMap.get(n.p).push(n);
+      }
+    }
+
+    if (megaInfo.kind === 'folder_file' && megaInfo.subId) {
+      const targetNode = byId.get(megaInfo.subId);
+      if (!targetNode || targetNode.t !== 0) {
+        return { valid: false, reason: 'Target file was not found inside this Mega.nz folder.' };
+      }
+      const nodeKey = await megaDecryptNodeKey(targetNode.k, sharedKey, megaInfo.id);
+      const attr = nodeKey ? await megaDecryptAttr(targetNode.a, megaXorFileKey(nodeKey)) : null;
+      const fileName = String(attr?.n || '').trim() || `mega_${megaInfo.subId}`;
+      const sizeBytes = Number(targetNode.s || 0);
+      return {
+        valid: true,
+        fileName,
+        sizeBytes,
+        contentType: 'application/octet-stream',
+        isFolder: false,
+        resolvedVia: 'Mega.nz Folder File API',
+        megaMeta: {
+          type: 'mega',
+          megaKind: 'folder_file',
+          id: megaInfo.id,
+          subId: megaInfo.subId,
+          url: megaInfo.url,
+          name: fileName,
+          size: sizeBytes,
+          isFolder: false,
+          childrenCount: 0
+        }
+      };
+    }
+
+    const rootNode = (megaInfo.subId && byId.get(megaInfo.subId)) || nodes.find(n => n.t === 1 && !byId.has(n.p)) || nodes.find(n => n.t === 1);
+    if (!rootNode) {
+      return { valid: false, reason: 'Could not locate target folder inside Mega.nz share.' };
+    }
+    const rootKey = await megaDecryptNodeKey(rootNode.k, sharedKey, megaInfo.id);
+    const rootAttr = rootKey ? await megaDecryptAttr(rootNode.a, rootKey.slice(0, 16)) : null;
+    const folderName = String(rootAttr?.n || '').trim() || `Mega_${megaInfo.id}`;
+
+    let totalSize = 0;
+    let fileCount = 0;
+    const queue = [rootNode.h];
+    const seen = new Set();
+    while (queue.length) {
+      const curId = queue.shift();
+      if (seen.has(curId)) continue;
+      seen.add(curId);
+      for (const ch of (childrenMap.get(curId) || [])) {
+        if (ch.t === 0) {
+          fileCount++;
+          totalSize += Number(ch.s || 0);
+        } else if (ch.t === 1) {
+          queue.push(ch.h);
+        }
+      }
+    }
+    if (fileCount === 0) {
+      return { valid: false, reason: 'This Mega.nz folder contains no downloadable files.' };
+    }
+    return {
+      valid: true,
+      fileName: folderName,
+      sizeBytes: totalSize,
+      contentType: 'inode/directory',
+      isFolder: true,
+      resolvedVia: 'Mega.nz Folder API',
+      megaMeta: {
+        type: 'mega',
+        megaKind: megaInfo.subId ? 'subfolder' : 'folder',
+        id: megaInfo.id,
+        subId: megaInfo.subId || '',
+        url: megaInfo.url,
+        name: folderName,
+        size: totalSize,
+        isFolder: true,
+        childrenCount: fileCount
+      }
+    };
+  } catch (_) {
+    const guess = isFolderRoot ? `Mega_${megaInfo.id}` : `mega_${megaInfo.id}`;
+    return {
+      valid: true,
+      fallback: true,
+      fileName: guess,
+      sizeBytes: 0,
+      contentType: isFolderRoot ? 'inode/directory' : 'application/octet-stream',
+      isFolder: isFolderRoot,
+      resolvedVia: 'Mega.nz (Runner Metadata)',
+      megaMeta: {
+        type: 'mega',
+        megaKind: megaInfo.kind,
+        id: megaInfo.id,
+        subId: megaInfo.subId || '',
+        url: megaInfo.url,
+        name: guess,
+        size: 0,
+        isFolder: isFolderRoot,
+        childrenCount: 0
+      }
+    };
+  }
+}
+
+async function resolveMegaInput(megaInfo, rawUrl, viaChain = []) {
+  const insp = await inspectMegaLink(megaInfo);
+  if (!insp.valid) {
+    return { kind: 'error', reason: insp.reason };
+  }
+  return {
+    kind: 'mega',
+    megaInfo: insp.megaMeta,
+    verification: {
+      valid: true,
+      fileName: insp.fileName,
+      sizeBytes: insp.sizeBytes || 0,
+      contentType: insp.contentType || 'application/octet-stream',
+      acceptRanges: true,
+      isFolder: !!insp.isFolder
+    },
+    finalUrl: insp.megaMeta?.url || rawUrl,
+    sourceUrl: insp.megaMeta?.url || rawUrl,
+    resolvedVia: [...viaChain, insp.resolvedVia || 'Mega.nz API'].filter(Boolean).join(' → ')
+  };
+}
+
 function normalizeSourceForgeUrl(rawUrl) {
   try {
     const u = new URL(rawUrl);
@@ -9366,6 +9776,11 @@ async function resolveAndInspectInput(rawUrl, accessToken, env) {
     };
   }
 
+  const megaInit = parseMegaUrl(rawUrl);
+  if (megaInit) {
+    return await resolveMegaInput(megaInit, rawUrl);
+  }
+
   let currentUrl = normalizeSourceForgeUrl(rawUrl);
   const sfInit = isSourceForgeUrl(currentUrl) ? parseSourceForgeProjectPath(currentUrl) : null;
   if (sfInit && sfInit.kind === 'folder') {
@@ -9436,6 +9851,11 @@ async function resolveAndInspectInput(rawUrl, accessToken, env) {
         sourceUrl: currentUrl,
         resolvedVia: [...viaChain, pdInsp.resolvedVia || 'Pixeldrain API'].filter(Boolean).join(' → ')
       };
+    }
+
+    const megaHop = parseMegaUrl(currentUrl);
+    if (megaHop) {
+      return await resolveMegaInput(megaHop, currentUrl, viaChain);
     }
 
     const tgPost = parseTelegramPostUrl(currentUrl);
