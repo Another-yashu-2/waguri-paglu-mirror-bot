@@ -1435,6 +1435,16 @@ def _is_instagram_post_or_story(url: str) -> bool:
     return bool(re.match(r"^/(?:[a-z0-9._-]+/)?(?:p|stories|highlights)/", path))
 
 
+def _is_instagram_story_url(url: str) -> bool:
+    if not _is_instagram_url(url):
+        return False
+    try:
+        path = (urllib.parse.urlparse(url).path or "").lower()
+    except Exception:
+        return False
+    return bool(re.match(r"^/(?:[a-z0-9._-]+/)?(?:stories|highlights)/", path))
+
+
 def _is_tiktok_photo_url(url: str) -> bool:
     if not _is_tiktok_url(url):
         return False
@@ -1443,6 +1453,104 @@ def _is_tiktok_photo_url(url: str) -> bool:
     except Exception:
         return False
     return "/photo/" in path
+
+
+def _tiktok_video_alias_url(url: str) -> str:
+    """Rewrite TikTok /photo/ URL to /video/ so yt-dlp TikTokIE matches and fetches aweme metadata."""
+    if not _is_tiktok_photo_url(url):
+        return url
+    return url.replace("/photo/", "/video/", 1)
+
+
+def _resolve_social_share_url(url: str) -> str:
+    """Resolve instagr.am or instagram.com/share/ redirect URLs into canonical /p/ or /reel/ URLs."""
+    if not _is_instagram_url(url):
+        return url
+    try:
+        p = urllib.parse.urlparse(url)
+        host = (p.hostname or "").lower()
+        path = (p.path or "").lower()
+    except Exception:
+        return url
+    if "instagr.am" in host and "/share/" not in path:
+        return p._replace(netloc="www.instagram.com").geturl()
+    if "/share/" not in path and "instagr.am" not in host:
+        return url
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            final_url = resp.geturl() or url
+            if _is_instagram_url(final_url) and "/accounts/login" not in final_url:
+                return final_url
+    except Exception:
+        pass
+    if "instagr.am" in host:
+        return p._replace(netloc="www.instagram.com").geturl()
+    return url
+
+
+def _pick_best_ig_thumb_url(thumbs: list) -> str:
+    """Pick the highest-resolution uncropped image URL from yt-dlp's Instagram thumbnails list."""
+    best = None
+    for idx, cand in enumerate(thumbs or []):
+        if not isinstance(cand, dict):
+            continue
+        u = str(cand.get("url") or "").strip()
+        if not u:
+            continue
+        is_small_crop = bool(re.search(r"[?&]stp=[^&]*(?:s\d+x\d+|p\d+x\d+|c\d+\.)", u))
+        area = int(cand.get("width") or 0) * int(cand.get("height") or 0)
+        score = (0 if is_small_crop else 1, area, idx)
+        if best is None or score > best[0]:
+            best = (score, u)
+    return best[1] if best else ""
+
+
+def _ig_info_has_images(ig_info: dict) -> bool:
+    """Return True if captured yt-dlp Instagram _extract_product metadata includes photo slides."""
+    if not isinstance(ig_info, dict):
+        return False
+    if ig_info.get("_type") == "playlist":
+        entries = ig_info.get("entries") or []
+        return any(isinstance(e, dict) and not e.get("formats") and bool(e.get("thumbnails")) for e in entries)
+    return not ig_info.get("formats") and bool(ig_info.get("thumbnails"))
+
+
+def _tt_extract_media_items(aweme_detail: dict) -> tuple[list, list]:
+    """Extract (image_url_lists, audio_urls) from a TikTok web or mobile aweme_detail dict."""
+    if not isinstance(aweme_detail, dict):
+        return [], []
+    img_lists = []
+    web_imgs = (aweme_detail.get("imagePost") or {}).get("images") or []
+    for img in web_imgs:
+        if isinstance(img, dict):
+            urls = [u for u in ((img.get("imageURL") or {}).get("urlList") or []) if u]
+            if urls:
+                img_lists.append(urls)
+    if not img_lists:
+        app_imgs = (aweme_detail.get("image_post_info") or {}).get("images") or []
+        for img in app_imgs:
+            if not isinstance(img, dict):
+                continue
+            node = img.get("display_image") or img.get("owner_watermark_image") or {}
+            urls = [u for u in (node.get("url_list") or []) if u]
+            if urls:
+                img_lists.append(urls)
+
+    audio_urls = []
+    music = aweme_detail.get("music") or {}
+    if isinstance(music, dict):
+        if music.get("playUrl"):
+            audio_urls.append(str(music["playUrl"]))
+        for u in ((music.get("play_url") or {}).get("url_list") or []):
+            if u:
+                audio_urls.append(str(u))
+    return img_lists, audio_urls
+
+
+def _tt_aweme_has_images(aweme_detail: dict) -> bool:
+    img_lists, _ = _tt_extract_media_items(aweme_detail)
+    return bool(img_lists)
 
 
 def parse_timestamp_seconds(val: str) -> float:
@@ -1529,11 +1637,20 @@ def ytdl_format_spec(quality: str, container: str, format_id: str = "", has_audi
     return base
 
 
-def friendly_ytdl_error(msg: str) -> str:
+def friendly_ytdl_error(msg: str, url: str = "", has_site_cookies: bool = None) -> str:
     low = (msg or "").lower()
     if "age" in low and ("confirm" in low or "restrict" in low or "sign in" in low):
         return "This video is age-restricted and requires valid YTDL_COOKIES."
-    if "sign in to confirm" in low or "not a bot" in low or "cookies" in low or "login required" in low:
+    if (
+        "sign in to confirm" in low
+        or "not a bot" in low
+        or "cookies" in low
+        or "login required" in low
+        or "requires authentication" in low
+    ):
+        if has_site_cookies is False:
+            host = (urllib.parse.urlparse(url).hostname or "").lower() or "this site"
+            return f"Post on {host} requires login cookies (none configured for {host} in YTDL_COOKIES)."
         if (YTDL_COOKIES or "").strip():
             return "Cookies rejected or expired — refresh the YTDL_COOKIES GitHub secret."
         return "Site requested anti-bot verification or sign-in cookies (add YTDL_COOKIES GitHub secret)."
@@ -1544,6 +1661,38 @@ def friendly_ytdl_error(msg: str) -> str:
     if "geo" in low and "restrict" in low:
         return "This video is geo-restricted in the runner region."
     return msg
+
+
+def _cookiefile_has_domain(cookie_path, url: str) -> bool:
+    """Return True if cookie_path contains at least one cookie matching url's host."""
+    if not cookie_path or not url:
+        return False
+    p = Path(cookie_path)
+    if not p.is_file():
+        return False
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower().rstrip(".")
+        if not host:
+            return False
+        aliases = {host, host.removeprefix("www.")}
+        if _is_instagram_url(url):
+            aliases.add("instagram.com")
+        elif _is_tiktok_url(url):
+            aliases.add("tiktok.com")
+        elif "youtube.com" in host or "youtu.be" in host:
+            aliases.add("youtube.com")
+        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            dom = s.split("\t", 1)[0].strip().lower().lstrip(".")
+            if not dom:
+                continue
+            if any(a == dom or a.endswith("." + dom) for a in aliases):
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def _json_cookies_to_netscape(items: list) -> str:
@@ -4158,10 +4307,197 @@ class Mirror:
         if not files:
             tail = "\n".join(log_tail[-8:])
             low = tail.lower()
+            has_ck = _cookiefile_has_domain(cookie_path, url) if cookie_path else False
             if "login" in low or "401" in low or "cookies" in low or "unauthorized" in low:
+                if cookie_path and not has_ck:
+                    host = (urllib.parse.urlparse(url).hostname or "").lower() or "this site"
+                    raise RuntimeError(f"Post on {host} requires login cookies (none configured for {host} in YTDL_COOKIES).")
                 raise RuntimeError("Post requires authentication or valid YTDL_COOKIES (login/rate-limit wall).")
-            raise RuntimeError(friendly_ytdl_error(tail) or f"gallery-dl exited with code {proc.returncode}: {tail[:220]}")
+            raise RuntimeError(
+                friendly_ytdl_error(tail, url=url, has_site_cookies=has_ck)
+                or f"gallery-dl exited with code {proc.returncode}: {tail[:220]}"
+            )
         return files
+
+    def _download_social_asset_via_ydl(self, dl_ydl, asset_url: str, dst_path: Path, headers: dict, title: str, engine: str) -> Path:
+        """Stream an image/media CDN URL through yt-dlp's session (preserving TLS/headers) with cancel & ticks."""
+        global cancelled
+        part = dst_path.with_name(dst_path.name + ".part")
+        part.unlink(missing_ok=True)
+        req_headers = dict(headers or {})
+        try:
+            from yt_dlp.networking.common import Request as YdlRequest
+            req = YdlRequest(asset_url, headers=req_headers)
+        except Exception:
+            req = urllib.request.Request(asset_url, headers=req_headers)
+
+        done = 0
+        last_tick = time.time()
+        resp_ctx = dl_ydl.urlopen(req)
+        with resp_ctx as resp:
+            try:
+                total = int(resp.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                total = 0
+            with open(part, "wb") as fp:
+                while True:
+                    if cancelled:
+                        part.unlink(missing_ok=True)
+                        raise InterruptedError("Cancelled by user")
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    fp.write(chunk)
+                    done += len(chunk)
+                    now = time.time()
+                    if now - last_tick >= 0.8:
+                        pct = (100.0 * done / total) if total > 0 else 0.0
+                        self.tick(title, "Downloading Post..", pct, done, total, 0, None, engine)
+                        last_tick = now
+        if not part.is_file() or part.stat().st_size <= 0:
+            part.unlink(missing_ok=True)
+            raise RuntimeError(f"Empty response downloading asset: {dst_path.name}")
+        part.replace(dst_path)
+        return dst_path
+
+    def _download_ig_captured_info(self, ig_info: dict, url: str, yt_dir: Path, ydl_opts: dict, yt_dlp, state: dict) -> list:
+        """Download single photo, carousel, or mixed photo+video post captured from yt-dlp InstagramIE."""
+        global cancelled
+        for p in list(yt_dir.iterdir()):
+            if p.is_file():
+                p.unlink(missing_ok=True)
+
+        entries = list(ig_info.get("entries") or []) if ig_info.get("_type") == "playlist" else [ig_info]
+        if not entries:
+            return []
+
+        ch = ig_info.get("channel") or ig_info.get("uploader") or ""
+        ig_id = ig_info.get("id") or ""
+        raw_t = ig_info.get("title") or ""
+        if raw_t and not raw_t.startswith("Video by "):
+            state["playlist_title"] = raw_t
+        elif ch and ig_id:
+            state["playlist_title"] = f"{ch}_{ig_id}"
+
+        title = state.get("title") or "Instagram Post"
+        base_opts = {
+            k: ydl_opts[k]
+            for k in ("cookiefile", "ffmpeg_location", "js_runtimes", "socket_timeout", "retries")
+            if k in ydl_opts
+        }
+        base_opts.update({"quiet": True, "no_warnings": True, "noprogress": True})
+
+        with yt_dlp.YoutubeDL(base_opts) as dl_ydl:
+            for idx, entry in enumerate(entries, 1):
+                if cancelled:
+                    raise InterruptedError("Cancelled by user")
+                if not isinstance(entry, dict):
+                    continue
+                item_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(entry.get("id") or f"slide_{idx}"))
+                formats = [f for f in (entry.get("formats") or []) if isinstance(f, dict) and f.get("url")]
+                headers = dict(entry.get("http_headers") or ig_info.get("http_headers") or {"Referer": "https://www.instagram.com/"})
+
+                if formats:
+                    slide_ok = False
+                    slide_opts = dict(base_opts)
+                    slide_opts.update({
+                        "format": "bv*+ba/b",
+                        "merge_output_format": "mp4",
+                        "outtmpl": str(yt_dir / f"{idx:02d}_{item_id}.%(ext)s"),
+                        "writethumbnail": False,
+                        "concurrent_fragment_downloads": 8,
+                    })
+                    slide_entry = {k: v for k, v in entry.items() if k not in ("_type", "entries")}
+                    try:
+                        with yt_dlp.YoutubeDL(slide_opts) as slide_ydl:
+                            slide_ydl.process_ie_result(slide_entry, download=True)
+                        if any(p.is_file() and p.name.startswith(f"{idx:02d}_{item_id}.") and p.stat().st_size > 0 for p in yt_dir.iterdir()):
+                            slide_ok = True
+                    except Exception:
+                        slide_ok = False
+                    if not slide_ok:
+                        prog_fmts = sorted(
+                            formats,
+                            key=lambda f: (
+                                0 if (f.get("vcodec") != "none" and f.get("acodec") != "none") else (1 if f.get("acodec") == "none" and f.get("format_id", "").startswith(("0", "1", "2")) else 2),
+                                -int(f.get("height") or 0),
+                                -int(f.get("width") or 0),
+                            ),
+                        )
+                        best_f = prog_fmts[0]
+                        ext = f".{(best_f.get('ext') or 'mp4').lstrip('.')}"
+                        self._download_social_asset_via_ydl(
+                            dl_ydl, best_f["url"], yt_dir / f"{idx:02d}_{item_id}{ext}", headers, title, "yt-dlp Post"
+                        )
+                else:
+                    img_url = _pick_best_ig_thumb_url(entry.get("thumbnails") or [])
+                    if not img_url:
+                        continue
+                    ext_path = urllib.parse.urlparse(img_url).path.lower()
+                    ext = ".jpg"
+                    for cand_ext in (".jpg", ".jpeg", ".png", ".webp"):
+                        if ext_path.endswith(cand_ext):
+                            ext = ".jpg" if cand_ext == ".jpeg" else cand_ext
+                            break
+                    self._download_social_asset_via_ydl(
+                        dl_ydl, img_url, yt_dir / f"{idx:02d}_{item_id}{ext}", headers, title, "yt-dlp Photo"
+                    )
+
+        _normalize_downloaded_images(yt_dir)
+        return sorted(
+            [p for p in yt_dir.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl", ".temp", ".aria2")) and p.stat().st_size > 0],
+            key=lambda p: p.name,
+        )
+
+    def _download_tt_captured_aweme(self, aweme_detail: dict, webpage_url: str, yt_dir: Path, ydl_opts: dict, yt_dlp, state: dict) -> list:
+        """Download TikTok photo slideshow images (+ audio if present) from captured aweme_detail."""
+        global cancelled
+        img_lists, audio_urls = _tt_extract_media_items(aweme_detail)
+        if not img_lists:
+            return []
+
+        for p in list(yt_dir.iterdir()):
+            if p.is_file():
+                p.unlink(missing_ok=True)
+
+        title = str(aweme_detail.get("desc") or "").strip()[:80] or state.get("title") or "TikTok Slideshow"
+        state["playlist_title"] = title
+        headers = {"Referer": webpage_url or "https://www.tiktok.com/"}
+        base_opts = {k: ydl_opts[k] for k in ("cookiefile", "socket_timeout", "retries") if k in ydl_opts}
+        base_opts.update({"quiet": True, "no_warnings": True, "noprogress": True})
+
+        with yt_dlp.YoutubeDL(base_opts) as dl_ydl:
+            for idx, urls in enumerate(img_lists, 1):
+                if cancelled:
+                    raise InterruptedError("Cancelled by user")
+                for cand_url in urls:
+                    ext_path = urllib.parse.urlparse(cand_url).path.lower()
+                    ext = ".webp" if ".webp" in ext_path else ".jpg"
+                    try:
+                        self._download_social_asset_via_ydl(
+                            dl_ydl, cand_url, yt_dir / f"{idx:02d}_slide{ext}", headers, title, "yt-dlp Slideshow"
+                        )
+                        break
+                    except InterruptedError:
+                        raise
+                    except Exception:
+                        continue
+            for audio_url in audio_urls:
+                try:
+                    self._download_social_asset_via_ydl(
+                        dl_ydl, audio_url, yt_dir / "bgm.mp3", headers, title, "yt-dlp Slideshow"
+                    )
+                    break
+                except InterruptedError:
+                    raise
+                except Exception:
+                    continue
+
+        _normalize_downloaded_images(yt_dir)
+        return sorted(
+            [p for p in yt_dir.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl", ".temp", ".aria2")) and p.stat().st_size > 0],
+            key=lambda p: p.name,
+        )
 
     def ytdl_download(self, url: str, dest_dir: Path):
         global cancelled
@@ -4178,6 +4514,8 @@ class Mirror:
         trim_pre = (self.job.get("ytTrim") or "").strip()
         is_ig = _is_instagram_url(url)
         is_tt = _is_tiktok_url(url)
+        if is_ig:
+            url = _resolve_social_share_url(url)
         if not self.batch and not trim_pre and pl_mode_pre != "all" and (part_num > 1 or not (is_ig or is_tt)):
             meta = self._ytdl_probe_meta(url)
             if part_num > 1 or (int(meta.get("duration") or 0) > 18000 and not meta.get("is_live")):
@@ -4341,18 +4679,63 @@ class Mirror:
             return opts
 
         is_yt = _is_youtube_url(url)
-        prefer_gdl_first = (is_ig or is_tt) and not is_audio and not trim_spec and (
-            _is_instagram_post_or_story(url) or _is_tiktok_photo_url(url)
+        cookie_path = prepare_ytdl_cookiefile()
+        has_site_cookies = _cookiefile_has_domain(cookie_path, url) if cookie_path else False
+        prefer_gdl_first = not is_audio and not trim_spec and (
+            _is_instagram_story_url(url) or _is_tiktok_photo_url(url)
         )
         use_dashy_primary = is_yt and not trim_spec
         use_aria_primary = bool(shutil.which("aria2c")) and not is_yt and not trim_spec
-        cookie_path = prepare_ytdl_cookiefile()
+        captured = {"ig_info": None, "tt_aweme": None, "tt_webpage_url": None, "last_opts": {}}
+
+        def _attach_social_capture(ydl):
+            restorers = []
+            if not hasattr(ydl, "get_info_extractor"):
+                return restorers
+            if is_ig:
+                try:
+                    ig_ie = ydl.get_info_extractor("Instagram")
+                    orig_ep = getattr(ig_ie, "_extract_product", None)
+                    if callable(orig_ep):
+                        def wrapped_ep(product_info, video_id=None, get_comments=True, _orig=orig_ep):
+                            res = _orig(product_info, video_id=video_id, get_comments=get_comments)
+                            if isinstance(res, dict):
+                                captured["ig_info"] = res
+                            return res
+                        ig_ie._extract_product = wrapped_ep
+                        restorers.append(lambda _ie=ig_ie, _o=orig_ep: setattr(_ie, "_extract_product", _o))
+                except Exception:
+                    pass
+            if is_tt:
+                try:
+                    tt_ie = ydl.get_info_extractor("TikTok")
+                    orig_web = getattr(tt_ie, "_parse_aweme_video_web", None)
+                    if callable(orig_web):
+                        def wrapped_web(aweme_detail, webpage_url, video_id, extract_flat=False, _orig=orig_web):
+                            if isinstance(aweme_detail, dict):
+                                captured["tt_aweme"] = aweme_detail
+                                captured["tt_webpage_url"] = webpage_url
+                            return _orig(aweme_detail, webpage_url, video_id, extract_flat=extract_flat)
+                        tt_ie._parse_aweme_video_web = wrapped_web
+                        restorers.append(lambda _ie=tt_ie, _o=orig_web: setattr(_ie, "_parse_aweme_video_web", _o))
+                    orig_app = getattr(tt_ie, "_parse_aweme_video_app", None)
+                    if callable(orig_app):
+                        def wrapped_app(aweme_detail, _orig=orig_app):
+                            if isinstance(aweme_detail, dict):
+                                captured["tt_aweme"] = aweme_detail
+                            return _orig(aweme_detail)
+                        tt_ie._parse_aweme_video_app = wrapped_app
+                        restorers.append(lambda _ie=tt_ie, _o=orig_app: setattr(_ie, "_parse_aweme_video_app", _o))
+                except Exception:
+                    pass
+            return restorers
 
         def run_ydl(use_aria: bool, use_dashy: bool):
             global cancelled
             opts = build_ydl_opts(use_aria, use_dashy)
             if cookie_path:
                 opts["cookiefile"] = str(cookie_path)
+            captured["last_opts"] = opts
             dl_engine = "yt-dlp (16x)" if use_dashy else ("yt-dlp + Aria2c" if use_aria else "yt-dlp + FFmpeg")
             dl_phase = "Downloading (16x).." if (use_dashy or use_aria) else "Downloading.."
             state["engine"] = dl_engine
@@ -4389,11 +4772,20 @@ class Mirror:
 
             mon_thread = threading.Thread(target=monitor, daemon=True)
             mon_thread.start()
+            ydl_target_url = _tiktok_video_alias_url(url) if is_tt else url
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
-                    if isinstance(info, dict):
-                        state["playlist_title"] = info.get("title") or ""
+                    restorers = _attach_social_capture(ydl)
+                    try:
+                        info = ydl.extract_info(ydl_target_url, download=True)
+                        if isinstance(info, dict):
+                            state["playlist_title"] = info.get("title") or ""
+                    finally:
+                        for restore in restorers:
+                            try:
+                                restore()
+                            except Exception:
+                                pass
             finally:
                 stop_mon.set()
                 mon_thread.join(timeout=2)
@@ -4406,6 +4798,8 @@ class Mirror:
             except Exception:
                 if cancelled or not (use_aria_primary or use_dashy_primary):
                     raise
+                if (is_ig and _ig_info_has_images(captured["ig_info"])) or (is_tt and _tt_aweme_has_images(captured["tt_aweme"])):
+                    raise
                 # Accelerated path failed (e.g. live/no-clen YouTube or strict CDN); clean partial files and fall back
                 for p in list(yt_dir.iterdir()):
                     if p.is_file() and (p.name.endswith((".aria2", ".part", ".temp")) or ".part-Frag" in p.name):
@@ -4414,8 +4808,21 @@ class Mirror:
                 self.tick(state["title"], "Retrying (Native)..", 0.0, 0, 0, 0, None, "yt-dlp + FFmpeg", force=True)
                 run_ydl(False, False)
 
+        def try_captured_social_post() -> list:
+            base_opts = captured["last_opts"] or ({"cookiefile": str(cookie_path)} if cookie_path else {})
+            if is_ig and _ig_info_has_images(captured["ig_info"]):
+                self.tick(state["title"], "Downloading Post Photos..", 0.0, 0, 0, 0, None, "yt-dlp Photo", force=True)
+                return self._download_ig_captured_info(captured["ig_info"], url, yt_dir, base_opts, yt_dlp, state)
+            if is_tt and _tt_aweme_has_images(captured["tt_aweme"]):
+                self.tick(state["title"], "Downloading Slideshow..", 0.0, 0, 0, 0, None, "yt-dlp Slideshow", force=True)
+                return self._download_tt_captured_aweme(
+                    captured["tt_aweme"], captured.get("tt_webpage_url") or url, yt_dir, base_opts, yt_dlp, state
+                )
+            return []
+
         used_gdl = False
         gdl_files = []
+        social_files = []
         try:
             if prefer_gdl_first:
                 self.tick(state["title"], "Downloading Post..", 0.0, 0, 0, 0, None, "gallery-dl", force=True)
@@ -4429,19 +4836,26 @@ class Mirror:
                     try:
                         self.tick(state["title"], "Retrying (yt-dlp)..", 0.0, 0, 0, 0, None, "yt-dlp + FFmpeg", force=True)
                         run_ydl_with_retry()
+                        social_files = try_captured_social_post()
+                    except InterruptedError:
+                        raise
                     except Exception:
-                        raise gdl_err
+                        social_files = try_captured_social_post()
+                        if not social_files:
+                            raise gdl_err
             else:
                 try:
                     run_ydl_with_retry()
-                    if is_tt and not is_audio:
+                    if is_ig and not is_audio:
+                        social_files = try_captured_social_post()
+                    if is_tt and not is_audio and not social_files:
                         produced = [
                             p for p in yt_dir.iterdir()
                             if p.is_file() and not p.name.endswith((".part", ".ytdl", ".temp", ".aria2"))
                         ]
                         has_vid = any(p.suffix.lower() in VIDEO_EXTS for p in produced)
                         if not has_vid:
-                            # TikTok photo slideshows yield audio-only in yt-dlp; fetch photos + audio via gallery-dl
+                            # TikTok photo slideshows yield audio-only in yt-dlp; fetch photos + audio via gallery-dl or captured aweme
                             try:
                                 self.tick(state["title"], "Fetching Slideshow..", 0.0, 0, 0, 0, None, "gallery-dl", force=True)
                                 gdl_files = self._gallery_dl_download(url, yt_dir, cookie_path)
@@ -4451,22 +4865,26 @@ class Mirror:
                                 raise
                             except Exception:
                                 shutil.rmtree(yt_dir / "gdl", ignore_errors=True)
+                            if not gdl_files:
+                                social_files = try_captured_social_post()
                 except (DownloadCancelled, InterruptedError):
                     raise
                 except Exception as ydl_err:
                     if cancelled or not (is_ig or is_tt):
                         raise
-                    for p in list(yt_dir.iterdir()):
-                        if p.is_file():
-                            p.unlink(missing_ok=True)
-                    self.tick(state["title"], "Fetching Post (Fallback)..", 0.0, 0, 0, 0, None, "gallery-dl", force=True)
-                    try:
-                        gdl_files = self._gallery_dl_download(url, yt_dir, cookie_path)
-                        used_gdl = True
-                    except InterruptedError:
-                        raise
-                    except Exception:
-                        raise ydl_err
+                    social_files = try_captured_social_post()
+                    if not social_files:
+                        for p in list(yt_dir.iterdir()):
+                            if p.is_file():
+                                p.unlink(missing_ok=True)
+                        self.tick(state["title"], "Fetching Post (Fallback)..", 0.0, 0, 0, 0, None, "gallery-dl", force=True)
+                        try:
+                            gdl_files = self._gallery_dl_download(url, yt_dir, cookie_path)
+                            used_gdl = True
+                        except InterruptedError:
+                            raise
+                        except Exception:
+                            raise ydl_err
         except DownloadCancelled:
             raise InterruptedError("Cancelled by user")
         except InterruptedError:
@@ -4474,7 +4892,7 @@ class Mirror:
         except Exception as e:
             if cancelled:
                 raise InterruptedError("Cancelled by user")
-            raise RuntimeError(friendly_ytdl_error(str(e)))
+            raise RuntimeError(friendly_ytdl_error(str(e), url=url, has_site_cookies=has_site_cookies))
         finally:
             if cookie_path:
                 cookie_path.unlink(missing_ok=True)
@@ -4482,8 +4900,11 @@ class Mirror:
         if cancelled:
             raise InterruptedError("Cancelled by user")
 
+        is_social_bundle = (used_gdl and bool(gdl_files)) or bool(social_files)
         if used_gdl and gdl_files:
             files = gdl_files
+        elif social_files:
+            files = social_files
         else:
             files = [
                 p for p in yt_dir.iterdir()
@@ -4513,7 +4934,7 @@ class Mirror:
             return f
 
         # Multiple files (playlist, photo carousel/slideshow, or external subtitle files): wrap in a folder
-        fallback_dir = f"Post_{JOB_ID}" if used_gdl else f"Playlist_{JOB_ID}"
+        fallback_dir = f"Post_{JOB_ID}" if is_social_bundle else f"Playlist_{JOB_ID}"
         raw_dir_name = self.single_name() or state["playlist_title"] or fallback_dir
         safe_dir_name = re.sub(r'[/\\?%*:|"<>]', "_", raw_dir_name).strip() or fallback_dir
         bundle = dest_dir / safe_dir_name
